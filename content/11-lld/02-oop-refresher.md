@@ -4,7 +4,7 @@ summary: The handful of object-oriented ideas an LLD interview actually tests â€
 difficulty: Medium
 scope: LLD
 tags: [oop, lld, fundamentals]
-prereqs: [three-day-plan]
+prereqs: [oop-concepts]
 unlocks: Turning a problem statement into a set of classes with clear jobs, and defending each one.
 ---
 
