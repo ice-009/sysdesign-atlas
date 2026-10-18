@@ -55,7 +55,7 @@ As covered in [Consensus](consensus.html): randomized election timeouts, terms, 
 
 **Ring** — election messages circulate around a logical ring accumulating IDs. Elegant, fragile in practice.
 
-Both assume reliable failure detection, which doesn't exist. Real systems use consensus.
+Both assume reliable failure detection — that every node can tell for sure whether another node is dead. That doesn't exist: a slow or cut-off node looks exactly like a dead one, so two nodes can each conclude "the leader is gone, it's me now". Real systems use consensus.
 
 ## Split brain
 
@@ -77,9 +77,11 @@ The defining failure. Two nodes each believe they are leader, usually because of
 
 **Prevention layers, and a strong answer names more than one:**
 
-**1. Majority quorum.** Only a partition containing more than half the nodes can elect. Since two disjoint majorities can't exist, two leaders can't be elected. This is why cluster sizes are odd — an even split would deadlock both halves.
+**1. Majority quorum.** Only a partition containing more than half the nodes can elect. Since two disjoint majorities can't exist, two leaders can't be elected. This is why cluster sizes are odd — a 4-node cluster split 2/2 leaves neither half with a majority, so nobody can elect a leader and the whole cluster stalls.
 
 **2. Fencing tokens.** Quorum prevents electing a second leader, but it doesn't stop the *old* leader from acting. A node that was partitioned may not yet know it lost leadership and can keep writing.
+
+The fix: every election produces an *epoch* — a number that goes up by one each time a new leader is chosen. The leader attaches its epoch to every write (this number is the "fencing token"), and storage remembers the highest epoch it has seen.
 
 ```diagram
    A is leader with epoch 7, gets partitioned (doesn't know it)
@@ -88,11 +90,11 @@ The defining failure. Two nodes each believe they are leader, usually because of
    A writes with epoch 7 → storage REJECTS (7 < 8) ✓
 ```
 
-The **resource** enforces this, not the election service. Without it, election alone cannot guarantee single-writer semantics. Same mechanism as in [distributed locks](../02-building-blocks/distributed-locks.html) — and naming it in a leader-election discussion is a distinctly senior move.
+The **resource** (the storage being written to) enforces this, not the election service. Without that check, election alone cannot guarantee that only one leader's writes get through. Same mechanism as in [distributed locks](../02-building-blocks/distributed-locks.html) — and naming it in a leader-election discussion is a distinctly senior move.
 
-**3. Lease self-fencing.** The leader stops acting the moment it fails to renew its lease, *before* the lease actually expires. Combined with a lease TTL longer than the leader's self-imposed stop threshold, this closes most of the window without relying on the resource.
+**3. Lease self-fencing.** The leader holds a lease (say, 10 s) and must keep renewing it. If a renewal fails, the leader stops acting *immediately* — it doesn't wait for the lease to run out. Pick numbers so the old leader always gives up first: for example, it stops after 6 s without a successful renewal, while nobody else can take over until the full 10 s lease expires. That gap closes most of the two-leader window without needing the storage to check anything. (Not all of it — a long garbage-collection pause can freeze the leader past both deadlines, which is why fencing tokens are still the stronger guarantee.)
 
-**4. STONITH.** Forcibly power off or network-isolate the old leader. Brutal, effective, used in systems where correctness dominates.
+**4. STONITH** ("Shoot The Other Node In The Head"). Forcibly power off or network-isolate the old leader. Brutal, effective, used in systems where correctness matters more than anything else.
 
 ## The availability gap
 
@@ -107,12 +109,15 @@ Every failover has a window where there is no leader and writes are rejected:
    writes resume                    TOTAL: seconds to a minute
 ```
 
-**Detection dominates.** Everything else is fast. And the timeout is an unavoidable tradeoff: too short causes spurious failovers under load (which are *themselves* an outage, plus they risk data loss on every switch); too long means a real failure costs minutes.
+**Detection dominates.** Everything else is fast. And the timeout is an unavoidable tradeoff:
+
+- **Too short** — a leader that's merely busy (slow to send heartbeats under heavy load) gets declared dead. These spurious failovers are *themselves* an outage, and each switch risks losing writes the old leader hadn't replicated yet.
+- **Too long** — a leader that really has died leaves you without writes for minutes.
 
 Typical values: 5–15 s for databases where a false failover is expensive, 1–3 s where failover is cheap and quick.
 
 :::goat Failovers aren't free
-"I'd tune the failure detector conservatively — maybe a 10-second timeout — because a spurious failover is more expensive than a few extra seconds of outage. Each failover risks losing unreplicated writes with async replication, invalidates connection pools, and cold-starts caches on the new leader. Systems that flap between leaders are usually less available than systems that fail over slowly."
+"I'd tune the failure detector conservatively — maybe a 10-second timeout — because a spurious failover is more expensive than a few extra seconds of outage. Each failover risks losing writes that hadn't replicated yet, forces every client to reconnect to the new leader, and starts the new leader with an empty cache. Systems that flap — switch leaders back and forth repeatedly — are usually less available than systems that fail over slowly."
 
 That inversion — that faster failover can reduce availability — is a genuinely senior observation.
 :::
@@ -121,7 +126,7 @@ That inversion — that faster failover can reduce availability — is a genuine
 
 Often the better design. Volunteer these:
 
-**1. Partition ownership.** Instead of one leader for everything, assign each *shard* an owner. Losing one owner affects one shard, and throughput scales with shard count.
+**1. Partition ownership.** Instead of one leader for everything, assign each *shard* an owner. Losing one owner affects one shard, and throughput scales with shard count. The *blast radius* — how much of the system breaks when one piece fails — shrinks from everything to 1/N.
 
 ```diagram
    ONE LEADER               PARTITIONED OWNERSHIP
@@ -137,7 +142,7 @@ This is how Kafka consumer groups, sharded databases, and cell-based architectur
 
 **3. Make the work idempotent and let everyone do it.** If a scheduled job is [idempotent](idempotency.html), running it on all N instances is wasteful but correct. For cheap jobs this beats the complexity of election outright — and saying so is a good instinct.
 
-**4. Deterministic assignment.** Hash the task to an instance. No coordination at all, as long as membership is agreed. Degrades gracefully — a wrong assignment during a membership change means a duplicate or a brief gap, not corruption.
+**4. Deterministic assignment.** Hash the task to an instance: `hash("nightly-report") % 3 = 1`, so instance 1 runs it. No coordination at all, as long as every instance agrees on the list of instances. Degrades gracefully — while an instance is joining or leaving, two instances may briefly disagree on the list, so a task runs twice or not at all for a moment. That's a duplicate or a brief gap, not corruption.
 
 ## Practical checklist
 

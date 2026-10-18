@@ -43,7 +43,8 @@ The scores are turned into probabilities by a step called **softmax**, which squ
      T = 0.5   →  [0.87, 0.12, 0.02]    sharper, more confident
      T = 1.0   →  [0.67, 0.24, 0.09]    the model's own distribution
      T = 2.0   →  [0.51, 0.31, 0.19]    flatter, more random
-     T → 0     →  [1.00, 0.00, 0.00]    argmax (greedy)
+     T → 0     →  [1.00, 0.00, 0.00]    argmax: always the top
+                                         token (greedy)
      T → ∞     →  [0.33, 0.33, 0.33]    uniform
 
    T < 1 amplifies existing preferences.
@@ -51,11 +52,11 @@ The scores are turned into probabilities by a step called **softmax**, which squ
 ```
 :::
 
-**Temperature 0 is greedy decoding**, and it is not the same as "the best answer." Greedy picks the highest-probability token at every step, which frequently walks into a locally attractive path with no good continuation. It also produces repetition loops, because the highest-probability continuation of a repeated phrase is often to repeat it again.
+**Temperature 0 is greedy decoding**, and it is not the same as "the best answer." Greedy picks the highest-probability token at every step. The best-looking word *now* can commit the sentence to a direction where every later option is poor — like always taking the street that points most directly at your destination and ending up in a dead end. It also produces repetition loops, because the highest-probability continuation of a repeated phrase is often to repeat it again.
 
 ## Truncation: top-k and top-p
 
-The problem with pure sampling is the tail. A vocabulary of 100,000 tokens where 99,000 have tiny probabilities still has meaningful total mass down there — and sampling from it occasionally produces a genuinely incoherent token that then conditions everything after it.
+The problem with pure sampling is the **tail** — the long list of individually unlikely tokens. In a vocabulary of 100,000 tokens, 99,000 may each have a tiny probability, but together they can still add up to a noticeable share. Sampling from that share occasionally picks a genuinely incoherent token. And because every later token is generated from everything before it, that one bad token drags the rest of the output off course.
 
 ```diagram
    TOP-K (k = 40)              TOP-P / NUCLEUS (p = 0.9)
@@ -77,13 +78,13 @@ The problem with pure sampling is the tail. A vocabulary of 100,000 tokens where
 
 Two more knobs you'll see:
 
-- **Min-p** — keep tokens with probability at least `min_p × max_prob`. Behaves better than top-p at high temperature.
+- **Min-p** — keep tokens with probability at least `min_p × max_prob` (with min_p = 0.1 and a top token at 60%, keep everything above 6%). Because the cut-off moves with the top token's confidence, it behaves better than top-p at high temperature, where flattening lets top-p's set fill up with junk.
 - **Repetition / frequency / presence penalties** — subtract from the logits of tokens already emitted. Blunt instruments; they suppress legitimate repetition too (a variable name in code, a word in a list). Prefer fixing the prompt.
 
 :::trap "Temperature 0 makes output deterministic"
 It makes *sampling* deterministic. The output can still vary, for reasons that live entirely in the infrastructure:
 
-- **Batch composition.** Floating-point reductions aren't associative, and kernels choose different reduction orders depending on batch shape. Different batch → different rounding → occasionally a different argmax when two logits are nearly tied.
+- **Batch composition.** Adding up many floating-point numbers gives slightly different results depending on the order — `(a + b) + c` can differ from `a + (b + c)` in the last digit. GPU kernels choose that order based on the batch shape. So a different batch means different rounding, which occasionally flips which token is on top when two logits are nearly tied.
 - **MoE routing.** Capacity-based token dropping depends on what else is in the batch.
 - **Hardware and kernel versions.** A different GPU or an upgraded inference engine changes numerics.
 
@@ -112,15 +113,15 @@ Implementations compile the schema (JSON Schema, a regex, or a context-free gram
 |---|---|---|
 | Prompt "return JSON" | None | Free, fails a few percent of the time |
 | Retry on parse failure | Eventual, probabilistic | Extra full generations |
-| **Constrained decoding** | **Absolute** | Mask computation per step; can be near-zero with precomputed automata |
+| **Constrained decoding** | **Absolute** | Mask computation per step; can be near-zero with precomputed state machines |
 | Fine-tuning for format | High, not absolute | Training cost |
 
-The efficient implementations (Outlines, XGrammar, llama.cpp's GBNF) precompute the token masks per automaton state, so the per-step cost is a lookup rather than a schema evaluation.
+The efficient implementations (Outlines, XGrammar, llama.cpp's GBNF) precompute the allowed-token mask for each state of the machine ahead of time, so the per-step cost is a lookup rather than a schema evaluation.
 
 :::goat Constrained decoding is a reliability change, not a convenience
 Any system that parses model output has a failure rate. At 2% parse failure and 20 tool calls in an agent trajectory, the probability of a clean run is `0.98²⁰ ≈ 67%` — a third of your runs fail on formatting alone.
 
-Constrained decoding takes that term to exactly zero. For [agent infrastructure](../07-ai-systems/agent-infrastructure.html) and any structured-extraction pipeline, this converts a probabilistic system into a deterministic one at the interface, which is what makes the rest of the error handling tractable.
+Constrained decoding takes that term to exactly zero. For [agent infrastructure](../07-ai-systems/agent-infrastructure.html) and any structured-extraction pipeline, this makes the interface — the point where your code reads the model's output — deterministic: it can no longer fail on format. Your error handling then only has to deal with wrong content, which is what makes it manageable.
 
 The remaining caveat worth naming: constraining the *format* does not constrain the *content*. The model will produce schema-valid nonsense if it doesn't know the answer — you've eliminated parse errors, not hallucination.
 :::
@@ -174,13 +175,13 @@ So: have a small, fast model guess the next few tokens, then have the large mode
 ```
 :::
 
-The critical property: **rejection sampling makes the output distribution mathematically identical to decoding from the large model alone.** This is not an approximation and not a quality tradeoff — accept a draft token with probability `min(1, p_target/p_draft)`, and on rejection sample from the adjusted residual distribution. You get the same distribution, faster.
+The critical property: **rejection sampling makes the output distribution mathematically identical to decoding from the large model alone.** This is not an approximation and not a quality tradeoff. Each draft token is accepted with probability `min(1, p_target/p_draft)`: always, if the large model likes that token at least as much as the draft did; only sometimes, if the draft was over-keen on it. On a rejection, the replacement is sampled from the leftover probability — the tokens the large model wanted more than the draft offered them. The maths works out so that every token has exactly the probability the large model alone would give it. You get the same distribution, faster.
 
 Variants that avoid needing a separate draft model:
 
 - **Medusa** — extra prediction heads on the target model itself, each guessing a future position.
-- **EAGLE** — draft at the feature level rather than the token level; higher acceptance rates.
-- **EAGLE-3** (2025) — drops EAGLE's feature-prediction constraint and fuses features from several layers of the target model; acceptance rises further, and it's widely supported in serving engines.
+- **EAGLE** — a small draft head predicts the target model's next internal hidden state (its "features") rather than the next token directly; higher acceptance rates.
+- **EAGLE-3** (2025) — stops forcing the draft to predict those features exactly, and instead feeds it features combined from several layers of the target model; acceptance rises further, and it's widely supported in serving engines.
 - **Multi-token prediction heads** — trained alongside the model itself (DeepSeek-V3 does this), so the model ships with its own drafter.
 - **Lookahead / n-gram** — draft by copying from the prompt. Extremely effective for code editing and summarisation, where much of the output is verbatim from the input.
 - **Self-speculative** — skip layers to form a cheap draft from the same weights.
@@ -195,7 +196,7 @@ The right deployment is adaptive: speculate when the batch is small, disable it 
 
 ## Beam search, and why it fell out of favour
 
-Beam search maintains *b* candidate sequences and expands all of them, keeping the highest total log-probability. It remains standard for translation and other tasks with one correct answer.
+Beam search keeps *b* candidate sequences in play at once. At each step it extends all of them and keeps the *b* with the highest combined probability over the whole sequence so far. It remains standard for translation and other tasks with one correct answer.
 
 For open-ended generation it is worse than sampling, and the reason is interesting: **the highest-probability sequence is not the best text.** Optimising for total likelihood produces short, generic, repetitive output — the model's idea of the safest possible thing to say. Human text is *surprising* in a measurable way, and sampling reproduces that; maximising likelihood specifically removes it.
 

@@ -87,7 +87,7 @@ So in an interview, you can draw one box labelled "load balancer / reverse proxy
 
 A proxy can work at two depths:
 
-- **Layer 4 (transport):** it forwards TCP connections without looking inside. Very fast, works for any protocol, but can't route by URL or cache — it doesn't know what an HTTP request is.
+- **Layer 4 (transport):** it forwards TCP connections without looking inside — it only sees addresses and ports, and passes the bytes through. Very fast, works for any protocol, but can't route by URL or cache — it doesn't know what an HTTP request is.
 - **Layer 7 (application):** it reads the HTTP request — path, headers, cookies — so it can route, cache, rewrite and rate-limit per user. More work per request, much more capability.
 
 Most web systems use layer 7 at the edge. Layer 4 shows up where raw speed matters or the protocol isn't HTTP. [Load Balancing](load-balancing.html) covers the trade-off in more detail.
@@ -96,7 +96,7 @@ Most web systems use layer 7 at the edge. Layer 4 shows up where raw speed matte
 
 Putting a proxy in front changes what the application sees, and forgetting this causes real bugs:
 
-- **The client's address.** The app sees every request coming from the proxy. The proxy adds a header — `X-Forwarded-For: 203.0.113.7` — and the app must read *that*, but only trust it from its own proxies (anyone can send that header).
+- **The client's address.** The app sees every request coming from the proxy. The proxy adds a header — `X-Forwarded-For: 203.0.113.7` — and the app must read *that* instead. But only trust the value your own proxy added. A client can put a fake `X-Forwarded-For` in its own request, and if the app believes it, an attacker can dodge per-IP rate limits or bans just by claiming a different address.
 - **Whether it was HTTPS.** If TLS ends at the proxy, the app sees plain HTTP. The proxy passes `X-Forwarded-Proto: https` so the app builds correct links.
 - **Timeouts.** The proxy has its own timeout. If the app allows 60 seconds but the proxy gives up at 30, users see errors for requests the app is still happily processing.
 

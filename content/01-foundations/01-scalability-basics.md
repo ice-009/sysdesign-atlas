@@ -25,7 +25,14 @@ Buy a bigger machine. More cores, more RAM, faster disks.
 
 **Genuinely underrated.** Modern hardware is enormous — a single server can have 128+ cores and multiple terabytes of RAM. A well-indexed Postgres instance on such a box handles tens of thousands of transactions per second and stores billions of rows. That covers the entire lifetime of most products.
 
-**Advantages:** no distribution. No partial failure, no consistency negotiation, no distributed transactions, no cross-node latency. Every distributed systems problem in this curriculum is one you don't have.
+**Advantages:** no distribution. Everything lives on one machine, so a whole class of problems never arises:
+
+- no *partial failure* — half your machines up and half down, with each side unsure what the other did;
+- no keeping several copies of the data in agreement;
+- no *distributed transactions* — one change that must succeed or fail on several machines at once;
+- no waiting on the network between machines.
+
+Every distributed systems problem in this curriculum is one you don't have.
 
 **Limits:**
 - A hard ceiling. You eventually run out of "bigger."
@@ -40,9 +47,9 @@ When asked to design something at modest scale, propose vertical scaling explici
 
 Add more machines. This is what people mean by "scalable," and it introduces every hard problem in distributed systems: coordination, partial failure, consistency, and rebalancing.
 
-**Advantages:** near-linear headroom, commodity hardware, redundancy as a side effect, elasticity.
+**Advantages:** ten machines give you close to ten times the capacity; they can be cheap, ordinary servers; losing one still leaves the others running; and you can add or remove machines as traffic rises and falls (*elasticity*).
 
-**Costs:** the network is now in your critical path and it is unreliable. Data must be partitioned or replicated. Operational complexity grows faster than node count.
+**Costs:** every request now depends on messages between machines, and networks drop and delay messages. Data must be split across machines (*partitioned*) or copied to several of them (*replicated*). And the operational work grows faster than the machine count — ten machines means ten things to deploy, monitor and debug, plus every way they can disagree with each other.
 
 ## The prerequisite: statelessness
 
@@ -80,7 +87,11 @@ Two standard fixes:
 1. **Externalize state** — sessions in Redis, uploads in object storage, everything durable in the database. Application servers become interchangeable and disposable.
 2. **Signed tokens** — put the state in a token the client carries (a JWT: a small blob of user data, signed by you so it can't be forged). No lookup at all, but cancelling one early becomes hard, and its contents can go stale. Usually paired with short expiry plus a refresh token.
 
-Sticky sessions (the LB pins a user to a server) are the tempting third option and mostly a trap: they break load distribution, make deploys disruptive, and turn a single server crash into user-visible logouts.
+Sticky sessions — the load balancer always sends the same user to the same server, so the session in that server's memory is always there — are the tempting third option and mostly a trap:
+
+- **Load stops spreading evenly.** A server that happens to get a few heavy users stays overloaded, because the balancer isn't allowed to move them.
+- **Deploys become disruptive.** Restarting a server to ship new code wipes the sessions it holds.
+- **A single crash logs users out.** Everyone pinned to that server loses their session at once.
 
 :::goat The reframe
 "Scaling the application tier" is nearly a solved problem once it's stateless — add machines behind a load balancer. **Essentially all real difficulty in scaling lives in the stateful layer:** databases, caches, queues. When you get a design prompt, spend your time there. Spending most of your attention on the stateless tier is a sign you have not yet found the actual constraint.
@@ -88,7 +99,7 @@ Sticky sessions (the LB pins a user to a server) are the tempting third option a
 
 ## The three axes
 
-A useful model borrowed from the "scale cube": there are exactly three directions to scale, and they compose.
+A useful model borrowed from the "scale cube": there are exactly three directions to scale, and you can combine them freely.
 
 ```viz
 {
@@ -103,9 +114,9 @@ A useful model borrowed from the "scale cube": there are exactly three direction
 }
 ```
 
-**X — cloning.** Run *N* identical copies behind a load balancer. Cheapest and first. Solves stateless read/compute load. Solves nothing about data volume, since every clone holds the same data.
+**X — cloning.** Run *N* identical copies behind a load balancer. Cheapest and first. Solves "too many requests for one server's CPU" — each clone takes a share. Solves nothing about data volume, since every clone holds the same data.
 
-**Y — functional decomposition.** Split by responsibility: auth service, feed service, media service. Each scales and deploys independently, and each can pick its own datastore. Costs: network calls between services, distributed debugging, and the risk of a distributed monolith if boundaries are drawn badly.
+**Y — functional decomposition.** Split by responsibility: auth service, feed service, media service. Each scales and deploys independently, and each can pick its own datastore. Costs: network calls between services, debugging a request that crosses several of them, and the risk of a *distributed monolith* — services split so badly that they still have to change and deploy together, so you pay for the network without getting the independence.
 
 **Z — data partitioning.** Split the data itself; each node owns a subset. This is [sharding](../02-building-blocks/sharding.html), and it's the only axis that solves *data volume* and *write throughput*. It's also the most expensive to undo.
 
@@ -115,8 +126,8 @@ Real systems apply all three: a sharded database (Z), fronted by several statele
 
 "Scale" means nothing until you say *which* load. Always separate:
 
-- **Read scale** — solved with replicas and caches. Comparatively easy, because reads can be served from stale-but-close copies.
-- **Write scale** — solved with partitioning, batching, and async processing. Genuinely hard, because writes must be ordered and durable somewhere authoritative.
+- **Read scale** — solved with replicas and caches. Comparatively easy, because a read can be answered by any nearby copy, even one a fraction of a second out of date.
+- **Write scale** — solved with partitioning, batching, and async processing. Genuinely hard, because every write has to land in one official place (so two writes to the same thing are applied in a definite order) and be saved to disk there before you say "done". You can't just copy that place ten times.
 
 A 100:1 read/write ratio (typical for social products) and a 1:1 ratio (typical for ingest/telemetry) demand different architectures. Establish this ratio in the first two minutes of any interview.
 
@@ -160,7 +171,7 @@ Some part of any system can't be done in parallel — one lock, one counter, one
 :::paper Where scaling arguments come from
 Gene Amdahl's 1967 argument — "Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities" — is the origin of the observation that the serial fraction bounds your speedup. John Gustafson's 1988 rebuttal ("Reevaluating Amdahl's Law") is the reason the pessimism is overstated in practice: problem sizes grow with the machine.
 
-Neil Gunther's **Universal Scalability Law** extends both with a coherency term, which is what actually bends real throughput curves downward past a point rather than merely flattening them.
+Neil Gunther's **Universal Scalability Law** extends both with a coherency term — the cost of machines keeping each other up to date, which grows with every machine you add. That term is what actually bends real throughput curves downward past a point rather than merely flattening them.
 :::
 
 ## Check yourself

@@ -54,7 +54,7 @@ Every phase transition in these builds is triggered by a concrete number, not a 
 | Level | What it teaches | Builds |
 |---|---|---|
 | **1 — Foundations** | The shape of a design. One service, one database, one cache. | Pastebin, Image Host |
-| **2 — Scale** | Fanout, storage tiering, read/write asymmetry. | Instagram, Twitter |
+| **2 — Scale** | Fanout (one post delivered to many followers), storage tiering (hot vs cold storage), read/write asymmetry. | Instagram, Twitter |
 | **3 — Real-time & Media** | Persistent connections, streaming, bandwidth. | WhatsApp, Netflix |
 | **4 — Hard Constraints** | Geospatial, concurrent mutation, money. | Uber, Google Docs, Stripe |
 | **5 — AI Platforms** | GPU scheduling, token streaming, retrieval, agents, training runs. | LLM Serving, Chat Platform, RAG, Agents, Code Assistant, Evals, Fine-tuning, Voice, Pretraining |
@@ -70,7 +70,7 @@ Every build declares its prerequisites. At the top of each page you'll see one o
 **Ready** — every prerequisite is marked complete, so the build will land as *"of course, that follows"* rather than *"where did that come from?"*
 
 :::note It guides, it doesn't lock
-Nothing is gated. You can read any build at any time. The check exists because these designs assume things — a build that says "shard on `conversation_id`" only makes sense if [sharding](../building-blocks/sharding.html) is already in your head. Reading it cold produces recognition; reading it prepared produces understanding.
+Nothing is gated. You can read any build at any time. The check exists because these designs assume things — a build that says "shard on `conversation_id`" only makes sense if [sharding](../building-blocks/sharding.html) is already in your head. Read it cold (without the prerequisites) and you'll recognise the words but not see why they're the right choice. Read it prepared and each step follows from what you already know.
 
 If you're short on time, read anyway and backfill the gaps the build exposes. That's a legitimate strategy — it's [Track A](../start/how-to-use.html).
 :::
@@ -90,7 +90,7 @@ Each one follows the same structure:
 
 ## How to use them
 
-**If you're preparing for interviews:** do the build cold first. Sketch your own phases on paper for 20 minutes, then read and diff. The gap is your curriculum.
+**If you're preparing for interviews:** do the build cold first. Sketch your own phases on paper for 20 minutes, then read the build and compare it with your sketch. Whatever the build has that your sketch missed is exactly what you need to study next.
 
 **If you're building something real:** start at Phase 1 and stop at the phase that matches your actual scale. Most products never need Phase 4, and building it anyway is the most common form of wasted engineering.
 

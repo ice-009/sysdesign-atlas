@@ -31,7 +31,7 @@ That averaging step is the entire cost of data parallelism, and everything below
    every GPU applies the same ḡ → replicas stay in sync
 ```
 
-It's simple, it's the default, and it scales remarkably well — up to the point where the model no longer fits on one GPU. That point arrives much sooner than people expect.
+In PyTorch this plain version is called **DDP** (DistributedDataParallel). It's simple, it's the default, and it scales remarkably well — up to the point where the model no longer fits on one GPU. That point arrives much sooner than people expect.
 
 ## Why it hits a wall
 
@@ -57,14 +57,16 @@ The wall is not the weights. It's everything else training requires — and most
      The weights are only 14 GB of that 112 GB —
      OPTIMIZER STATE IS 75% OF THE BILL.
 ```
+
+Why "master weights"? The maths runs in BF16 for speed, but BF16 is too coarse to record tiny updates — adding 0.0001 to a weight of 1.0 in BF16 rounds straight back to 1.0. So the optimizer keeps a separate FP32 copy of every weight, applies updates to that, and copies a BF16 version back out for the next step.
 :::
 
 :::goat The observation that unlocked large-model training
 Every one of those N GPUs is holding an **identical copy** of the optimizer state. That's N copies of the same 12P bytes, and there is no reason for it — each GPU only needs the optimizer state for the parameters it's about to update.
 
-ZeRO (Zero Redundancy Optimizer) removes the duplication: shard the optimizer state, then the gradients, then the parameters themselves across the data-parallel group, and gather what you need, when you need it, then throw it away.
+ZeRO (Zero Redundancy Optimizer) removes the duplication by **sharding**: split each piece of state into N parts and give each GPU just one part. It does this first for the optimizer state, then the gradients, then the parameters themselves. When a GPU needs a piece it doesn't own, it fetches it from the GPU that does, uses it, then throws it away.
 
-The reframe is that data parallelism was never really about replication — it was about *convenience*. Once you're willing to pay some communication to avoid redundancy, the same technique trains models an order of magnitude larger.
+The reframe: giving every GPU a full copy of everything was never essential to data parallelism — it was just the simplest way to build it. Once you're willing to pay some extra network traffic to avoid storing duplicates, the same technique trains models an order of magnitude larger.
 :::
 
 ## The ZeRO stages
@@ -81,6 +83,8 @@ The reframe is that data parallelism was never really about replication — it w
   ]
 }
 ```
+
+How to read the formulas: anything still copied on every GPU costs its full size, and anything sharded costs its size divided by N. In stage 1, for example, weights (2P) and gradients (2P) are still copied everywhere — that's the 4P — while the 12P of optimizer state is split N ways.
 
 :::derive Memory per GPU at each stage
 ```
@@ -111,11 +115,13 @@ The reframe is that data parallelism was never really about replication — it w
 
    Communication per step ≈ 1.5× DDP's all-reduce volume,
    but spread across many small operations rather than one
-   large one — which makes it easier to overlap and harder
-   to make efficient.
+   large one. That makes it easier to overlap (fetch layer
+   L+1 while computing layer L), but harder to make
+   efficient, because every small message pays its own
+   fixed latency cost.
 ```
 
-**FSDP** (Fully Sharded Data Parallel) is PyTorch's native implementation of the same idea, organised around wrapping modules rather than a separate library. Same mechanics, different ergonomics, and it's what most new PyTorch code uses.
+**FSDP** (Fully Sharded Data Parallel) is PyTorch's built-in implementation of the same idea. Instead of installing a separate library (ZeRO ships in Microsoft's DeepSpeed), you wrap parts of your model — say, each transformer block — in an FSDP wrapper, and each wrapped block becomes one unit that is gathered and freed together. Same mechanics, different ergonomics, and it's what most new PyTorch code uses.
 
 ## The communication cost, honestly
 
@@ -167,8 +173,8 @@ Everything above is parameter-related. Activations — the intermediate values s
 Data parallelism multiplies the effective batch size: 64 GPUs × 16 per GPU = 1,024 global batch. That's a *training dynamics* change, not just a throughput change.
 
 - **Learning rate must scale.** Linear scaling (LR ∝ batch size) with a warmup period is the standard recipe. Without it, large-batch training diverges or converges worse.
-- **Large batches generalise worse**, past a point. There's a critical batch size beyond which more parallelism buys throughput and costs sample efficiency — you take fewer, better-estimated steps, and the total tokens needed goes up.
-- **Gradient accumulation** decouples the two: run *k* micro-batches, accumulate gradients, all-reduce once. This gets you a large effective batch on few GPUs, and it reduces communication frequency by *k*.
+- **Large batches stop paying off**, past a point. A bigger batch gives a more accurate gradient, but you take fewer steps through the same data. Up to a **critical batch size**, that trade is free. Beyond it, each extra example adds little accuracy, so you need *more total tokens* to reach the same quality — the extra GPUs buy speed but waste data and compute.
+- **Gradient accumulation** decouples batch size from GPU count: run *k* micro-batches one after another, add up their gradients, and all-reduce once. This gets you a large effective batch on few GPUs, and it reduces communication frequency by *k*.
 
 :::trap Scaling efficiency is not measured in GPUs
 "We scaled to 512 GPUs" says nothing without efficiency. The number that matters:

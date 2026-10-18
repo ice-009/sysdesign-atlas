@@ -37,7 +37,7 @@ Positions are meaningless once concurrency exists. Walk this in an interview —
    DIVERGENCE. Same operations, different final documents.
 ```
 
-A position index only means something relative to a specific document state. Locking solves it and defeats the purpose. Last-write-wins discards someone's work.
+A position index only means something relative to a specific document state — "position 3" in Bob's copy is a different spot from "position 3" in Alice's copy once she's inserted a character. The obvious fixes don't work. Locking the document so one person edits at a time removes the conflict, but also removes the simultaneous editing, which is the whole product. Last-write-wins (keep whichever version arrived last) silently throws away someone's work.
 
 ## Phase 2 — Pick a convergence strategy
 
@@ -51,9 +51,9 @@ A position index only means something relative to a specific document state. Loc
    → insert@4 → "HXELYLO"  ✓ matches Bob
 ```
 
-Efficient (small ops, no per-character metadata), battle-tested, and genuinely hard to implement correctly — the transformation matrix grows with every operation type, and published algorithms have had correctness bugs found years later. Generally needs a **central server** to impose a canonical order.
+Efficient (small ops, no per-character metadata) and battle-tested — but genuinely hard to implement correctly. You need a transformation rule for every *pair* of operation types (insert vs insert, insert vs delete, delete vs format, ...), so adding one new operation type means writing rules against all the others. Published algorithms have had correctness bugs found years later. OT generally needs a **central server** to decide one official order of operations that every client then follows.
 
-**CRDTs** — give every character a globally unique, densely-orderable ID so operations commute by construction.
+**CRDTs** — give every character a globally unique ID that can be sorted, and where you can always invent a new ID between any two existing ones (*densely orderable*). Because each insert says "put this between these two IDs" rather than "at position 3", operations commute: applying them in any order produces the same document, so there's nothing to fix up afterwards.
 
 ```diagram
    Not "insert X at position 1" but
@@ -64,7 +64,7 @@ Efficient (small ops, no per-character metadata), battle-tested, and genuinely h
    regardless of arrival order.
 ```
 
-Correct by construction, works peer-to-peer and offline. Costs per-character metadata and tombstones that accumulate forever (deleted characters can't be fully removed without coordination).
+Correct by construction, works peer-to-peer and offline. The costs: every character carries its ID as extra metadata, and deletes leave behind *tombstones* — markers saying "this character was deleted", which other edits may still be pointing at. Tombstones accumulate forever, because you can't safely remove one until every replica has seen the delete, and confirming that needs coordination.
 
 :::goat The decision criterion
 "Both converge; they differ in where the complexity lives. OT keeps operations small and pushes complexity into transformation functions needing a central ordering point. CRDTs push it into the data structure with per-character metadata, but are correct by construction and work offline.
@@ -86,9 +86,9 @@ Naming the *criterion* rather than declaring a winner is what scores.
                           └───────────────────┘
 ```
 
-**Route every edit for a document to a single process**, by `hash(doc_id)`. That gives a natural serialization point — ordering becomes trivial and no distributed coordination is needed. Same [partitioned ownership](../distributed/leader-election.html) pattern that beats global leader election.
+**Route every edit for a document to a single process**, by `hash(doc_id)`. That gives a natural serialization point: one process sees every edit for that document and simply processes them in the order they arrive, so ordering becomes trivial and no distributed coordination is needed. This is the [partitioned ownership](../distributed/leader-election.html) pattern — instead of electing one leader for the whole system, each document has its own owner, so the work spreads across many servers.
 
-**Apply locally first.** The client applies its own keystroke immediately and reconciles when the authoritative order returns. Never wait for a round trip to render the user's own typing.
+**Apply locally first.** The client applies its own keystroke immediately. When the server sends back the official order of edits, the client adjusts its copy to match, if other people's edits landed in between. Never wait for a round trip to render the user's own typing.
 
 ## Phase 4 — Persistence
 
@@ -107,9 +107,9 @@ This is [event sourcing](../building-blocks/pub-sub.html) applied to a document:
 
 ## Phase 5 — Presence, and split brain
 
-**Cursors are ephemeral.** Broadcast over the same socket, never persist, drop freely under load, debounce to ~20/s. Data whose correct durability is *zero* — a good example of classifying data by requirement.
+**Cursors are ephemeral.** Broadcast them over the same socket, never persist them, drop them freely under load, and limit each user to ~20 cursor updates a second (debouncing). A cursor position is useless the instant it's out of date, so the right amount of durability for it is *zero* — a good example of deciding how to store data by what it actually needs.
 
-**Split brain is the real risk.** If two servers both believe they own a document, you get divergent histories that can't be merged. Prevent with [fencing tokens](../building-blocks/distributed-locks.html) on the persistence layer: each ownership grant carries an increasing epoch, and storage rejects writes from a stale one.
+**Split brain is the real risk.** If two servers both believe they own a document, you get divergent histories that can't be merged. Prevent with [fencing tokens](../building-blocks/distributed-locks.html) on the persistence layer. Each time a server is granted ownership, it gets a number (an *epoch*) higher than any before. Storage remembers the highest epoch it has seen and rejects writes carrying a lower one. So if server A (epoch 7) freezes, server B takes over with epoch 8, and then A wakes up and tries to write, its epoch-7 writes are refused.
 
 ## The decision log
 

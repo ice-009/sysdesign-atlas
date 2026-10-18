@@ -22,7 +22,7 @@ SELECT * FROM places
 WHERE lat BETWEEN 18.47 AND 18.56 AND lng BETWEEN 73.80 AND 73.90;
 ```
 
-Why this performs badly: a B-tree index is **one-dimensional**. An index on `(lat, lng)` can seek on `lat` efficiently, then must filter every row in that latitude band by longitude. A latitude band spans the entire planet — millions of rows to scan and discard.
+Why this performs badly: a B-tree index is **one-dimensional** — it sorts rows by one thing, then breaks ties with the next. An index on `(lat, lng)` can jump straight to rows with `lat` between 18.47 and 18.56. But that's a thin strip running right round the planet — through India, Thailand, the Caribbean and Mexico — and within it, rows are ordered by latitude, not longitude. So the database must read every row in the strip and check its longitude: millions of rows to scan and discard.
 
 Two separate indexes aren't better: the database intersects two large result sets, both huge.
 
@@ -90,15 +90,15 @@ Good fit for a proximity service holding a large but bounded set of static point
 
 The two modern production systems, and knowing the difference is a strong signal.
 
-**S2** projects the sphere onto the six faces of a cube, then applies a **Hilbert curve** to order cells within each face.
+**S2** projects the sphere onto the six faces of a cube, then applies a **Hilbert curve** to order cells within each face. A Hilbert curve is a single continuous line that snakes through every cell of a grid, visiting each once and only ever stepping to an adjacent cell. Number the cells in the order the line visits them, and you have your one-dimensional ordering.
 
-The Hilbert curve is the important part: it has better locality than the bit-interleaving of geohash — points close in 1D order are reliably close in 2D space, and the pathological boundary discontinuities are much rarer. S2 cells are also far more uniform in area than geohash cells, and every cell has a 64-bit ID, so it's just an integer range query.
+The Hilbert curve is the important part. Geohash's ordering takes big jumps — consecutive cells can be on opposite sides of the map. The Hilbert curve never jumps, so cells with nearby numbers are reliably near each other on the map, and the boundary problem described above happens much less often. S2 cells are also far more uniform in area than geohash cells, and every cell has a 64-bit ID, so it's just an integer range query.
 
 **H3** uses **hexagons** instead of squares. The advantage is subtle and real: a hexagon's six neighbours are all **equidistant** from its centre, while a square's eight neighbours are not (diagonal neighbours are 1.41× further). For anything modelling movement, coverage, or spatial averaging — surge pricing zones, delivery areas, demand heatmaps — hexagons behave much better.
 
 The catch: hexagons can't tile perfectly hierarchically (a hexagon can't be subdivided into smaller hexagons exactly), so H3's parent/child relationships are approximate. S2's squares nest perfectly.
 
-**Choosing:** S2 when you need exact hierarchical containment and region coverage; H3 when you're doing analytics over movement or spatial aggregation.
+**Choosing:** S2 when you need exact hierarchical containment and region coverage — "which of these delivery zones contains this point?", or describing a city's outline as a set of cells, where small cells must sit exactly inside big ones. H3 when you're doing analytics over movement or spatial aggregation — "how many ride requests per zone in the last 10 minutes?".
 
 ## PostGIS and R-trees
 
@@ -113,7 +113,7 @@ ORDER BY location <-> ST_MakePoint(73.85, 18.52)::geography
 LIMIT 20;
 ```
 
-GiST implements an **R-tree**: nested bounding rectangles, where a search descends only into boxes that intersect the query region. It handles polygons, distance ordering, and true geodesic math correctly — and the `<->` operator does an efficient k-nearest-neighbour search directly from the index.
+GiST implements an **R-tree**. Each node holds a rectangle that encloses everything beneath it — a box around Pune contains smaller boxes around each neighbourhood, which contain the individual points. A search descends only into boxes that overlap the query area and skips the rest. It handles polygons, distance ordering, and true *geodesic* math (distance along the Earth's curved surface) correctly — and the `<->` operator finds the k nearest points directly from the index, without computing the distance to every row.
 
 For millions of static points and modest QPS, this is genuinely the right answer, and it's one system instead of two.
 
@@ -127,8 +127,8 @@ Design responses:
 
 - **Keep it in memory.** Live positions belong in Redis or an in-process index, not a disk-backed database. This is ephemeral, high-churn data — durability is nearly worthless, since a 4-second-old position is already stale.
 - **Redis geospatial commands** (`GEOADD`/`GEOSEARCH`) implement geohash on top of sorted sets and handle this workload well.
-- **Update only on cell change.** If a driver hasn't left their cell, the index doesn't need updating — just the position value. This removes most index writes.
-- **Shard by region.** Positions in Pune don't need to be in the same index as positions in Berlin. Geographic sharding is natural here and gives you locality for free.
+- **Update only on cell change.** The index only records *which cell* each driver is in. In 4 seconds a driver usually moves a few dozen metres and stays in the same cell, so the index entry is unchanged — you only overwrite their stored exact position. Only the rare cell crossing needs an index write, which removes most index writes.
+- **Shard by region.** Positions in Pune don't need to be in the same index as positions in Berlin. Geographic sharding is natural here: a "drivers near me" query is always answered by the one shard covering that area, so it never has to ask every shard.
 - **Reduce frequency adaptively.** A stationary driver doesn't need 4-second updates; a fast-moving one does.
 
 ## Choosing

@@ -24,10 +24,10 @@ It is also the most expensive decision in this curriculum to reverse. So the fir
 - The data you actually read day to day no longer fits in memory, so the database starts evicting pages it needs moments later and every read goes to disk.
 - Write throughput exceeds one primary (~10–50K/s for tuned relational hardware).
 - Data volume makes backups, restores, and schema migrations operationally impossible.
-- A single instance's failure blast radius is unacceptable.
+- A single instance's failure blast radius — how much of the product breaks when that one machine dies — is unacceptable. With everything on one database, its failure takes down every user at once; with shards, one failure affects only that shard's users.
 
 :::goat Say what you'd do first
-"Before sharding I'd exhaust the cheaper options: better indexes, a read-through cache, moving cold data to archival storage, vertical scale, and functional splitting of tables onto separate databases. Sharding is a one-way door — cross-shard joins and transactions largely go away, and resharding later is a migration project. I'd only take it when writes or volume genuinely exceed one machine." That reasoning is what separates sharding as a decision from sharding as a reflex.
+"Before sharding I'd exhaust the cheaper options: better indexes, a read-through cache, moving cold data to archival storage, vertical scale (a bigger machine), and functional splitting — moving unrelated tables, like billing and user profiles, onto separate databases. Sharding is a one-way door, meaning very hard to undo once you've walked through — cross-shard joins and transactions largely go away, and resharding later is a migration project. I'd only take it when writes or volume genuinely exceed one machine." That reasoning is what separates sharding as a decision from sharding as a reflex.
 :::
 
 ## Partitioning strategies
@@ -62,7 +62,7 @@ Keep an explicit map from key (or key range) to shard.
 
 ### Geographic / tenant partitioning
 
-Shard by region (data residency, latency) or by customer (isolation, noisy-neighbor control). Common in B2B SaaS, where "one shard per large tenant, shared shards for small ones" is a standard and defensible pattern. Taken further, this becomes [cells and shuffle sharding](../03-distributed/cells-and-shuffle-sharding.html): independent stacks per group of customers, and random combinations of servers per customer so one toxic tenant can't take down its neighbours.
+Shard by region (data residency laws, latency) or by customer (isolation, noisy-neighbor control — one customer's heavy load can't slow down the others on different shards). Common in B2B SaaS, where "one shard per large tenant, shared shards for small ones" is a standard and defensible pattern. Taken further, this becomes [cells and shuffle sharding](../03-distributed/cells-and-shuffle-sharding.html): independent stacks per group of customers, and random combinations of servers per customer so one toxic tenant can't take down its neighbours.
 
 ## Choosing the partition key
 
@@ -70,12 +70,12 @@ Shard by region (data residency, latency) or by customer (isolation, noisy-neigh
 
 Four criteria:
 
-1. **High cardinality** — enough distinct values to spread across shards. `country` for a global app has ~200 values and terrible skew; `user_id` has millions.
+1. **High cardinality** — cardinality is the number of distinct values a column has. You need enough distinct values to spread across shards. `country` for a global app has ~200 values and terrible skew; `user_id` has millions.
 2. **Even distribution** — no single value should dominate.
 3. **Matches your access pattern** — the key must appear in most of your queries. If it doesn't, you don't know which shard has the answer, so you have to ask all of them and merge the results: a **scatter-gather**, which is as slow as your slowest shard and gets worse with every shard you add.
 4. **Keeps related data together** — data you read together should live together.
 
-Criteria 2 and 4 are often in tension, and saying so is worth points.
+Criteria 2 and 4 are often in tension, and saying so is worth points. Keeping related data together means grouping it under one key — but the bigger that group, the more likely one key becomes huge. Sharding a chat app by `conversation_id` keeps each chat whole, yet one enormous group chat then lands entirely on one shard.
 
 **Worked examples:**
 
@@ -93,7 +93,7 @@ Tempting and wrong. A message between Alice and Bob would be written to *both* u
 
 ## Hot spots and the celebrity problem
 
-Even a well-chosen key can produce skew, because real-world popularity follows a power law.
+Even a well-chosen key can produce skew, because real-world popularity follows a power law: a tiny number of items get a huge share of the activity, and most get almost none.
 
 Shard by `user_id` and most users generate a trickle of traffic — but one account with 100 million followers puts enormous load on one shard. That shard is now your system's bottleneck while the others idle.
 
@@ -102,16 +102,16 @@ Shard by `user_id` and most users generate a trickle of traffic — but one acco
 - **Key salting / sub-partitioning.** Split the hot key across sub-partitions: `celebrity_id:0` … `celebrity_id:9`, writes distributed randomly, reads gather all ten. Fixes writes; makes reads more expensive.
 - **Dedicated shards.** Detect hot keys and give them their own capacity. Requires directory-based routing — a concrete argument for that strategy.
 - **Cache the hot key aggressively.** If it's read-hot rather than write-hot, a cache in front removes most of the load. Often the simplest fix.
-- **Special-case the workload.** Social platforms typically don't fan out celebrity posts at all; followers pull them at read time. See [News Feed](../05-case-studies/news-feed.html).
+- **Special-case the workload.** For normal users, social platforms copy each new post into every follower's feed as it's written ("fan-out on write"). For a celebrity that would mean 100 million writes per post, so they don't. Instead, each follower's feed pulls the celebrity's recent posts in at read time. See [News Feed](../05-case-studies/news-feed.html).
 - **Two-tier: local + distributed cache** so the very hottest keys are served from application memory without a network hop.
 
-Detecting hot keys matters as much as fixing them: track per-key request rates (heavy-hitter sketches like count-min are the standard tool) and alert on skew.
+Detecting hot keys matters as much as fixing them: track per-key request rates and alert on skew. Counting every key exactly takes too much memory, so the standard tool is a **heavy-hitter sketch** such as count-min — a small fixed-size table of counters that gives approximate counts and reliably surfaces the few keys with very high traffic.
 
 ## Cross-shard operations — the real cost
 
 **Queries that don't include the shard key** must go to every shard (*scatter-gather*), which means:
 
-- Latency becomes the **slowest** shard's latency — [tail amplification](../01-fundamentals/latency-throughput.html) at full force.
+- Latency becomes the **slowest** shard's latency — [tail amplification](../01-fundamentals/latency-throughput.html) at full force. If each shard is slow only 1% of the time, a query that must wait for 100 shards hits at least one slow shard most of the time.
 - Cost scales with shard count, not result size.
 - Aggregation, sorting, and pagination must be merged in the coordinator layer, and `LIMIT 20 OFFSET 1000` becomes genuinely painful (each shard must return 1,020 rows so the coordinator can sort and slice).
 
@@ -159,7 +159,7 @@ Choose the logical shard count generously up front. It's cheap to have too many 
 
 A compact, complete answer looks like this:
 
-> "I'll shard on `conversation_id`. It has high cardinality, it's present in every read on the hot path, and it keeps a whole conversation on one shard so loading history is a single-shard query. The cost is that 'all messages for a user across conversations' becomes scatter-gather — I'd solve that with a separate index table sharded by `user_id`, kept in sync via CDC. For hot spots, a very large group chat could overload one shard; I'd detect that and sub-partition by time bucket. And I'd use 1,024 virtual shards from day one so growth is a directory update rather than a rehash."
+> "I'll shard on `conversation_id`. It has high cardinality, it's present in every one of the most frequent reads, and it keeps a whole conversation on one shard so loading history is a single-shard query. The cost is that 'all messages for a user across conversations' becomes scatter-gather — I'd solve that with a separate index table sharded by `user_id`, kept in sync via CDC. For hot spots, a very large group chat could overload one shard; I'd detect that and sub-partition by time bucket. And I'd use 1,024 virtual shards from day one so growth is a directory update rather than a rehash."
 
 Key, justification, named cost, mitigation, and an operational plan. That's the full shape.
 

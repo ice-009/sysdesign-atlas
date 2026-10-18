@@ -30,7 +30,7 @@ The table below is worth internalising, because the interesting column is not th
 The key insight: **each nine costs roughly 10× more than the last.** Going from 99% to 99.9% might mean adding a replica and health checks. Going from 99.99% to 99.999% means running in several regions at once with all of them live (**active-active**), switching away from a broken one automatically within seconds (**failover**), no human step anywhere in recovery, and an organisation that can ship changes without taking anything offline. That's a different company, not a different architecture.
 
 :::interview Push back on unrealistic targets
-When a requirement says "it should be highly available," push it into numbers and ask *what the availability is worth*. "Do we need four nines? That implies under five minutes of downtime a month, which rules out any manual failover step and means multi-AZ minimum. Three nines gives us 43 minutes and is dramatically cheaper. Which is right for this product?" Turning a vague adjective into a costed decision is exactly the senior behavior being tested.
+When a requirement says "it should be highly available," push it into numbers and ask *what the availability is worth*. "Do we need four nines? That implies under five minutes of downtime a month, which rules out any manual failover step and means multi-AZ minimum — copies in at least two availability zones, separate datacentre buildings that don't fail together.  Three nines gives us 43 minutes and is dramatically cheaper. Which is right for this product?" Turning a vague adjective into a costed decision is exactly the senior behavior being tested.
 :::
 
 ## Serial dependencies multiply
@@ -51,7 +51,7 @@ Every component was "highly available." The system is not. **Adding a dependency
 Two consequences that make good interview material:
 
 1. **Microservices have an availability tax.** A request touching 10 services each at 99.9% yields 0.999¹⁰ = 99.0% — 3.65 days of downtime a year. This is why mature microservice architectures invest so heavily in fallbacks, caching, and circuit breakers (a switch that stops calling a failing service for a while, instead of piling on requests that will time out anyway): they're buying back the availability that splitting things up spent.
-2. **Make dependencies optional.** If the recommendation service being down means "show popular items instead" rather than "return 500," it's no longer in your serial chain. Converting hard dependencies into soft ones is often the cheapest availability improvement available.
+2. **Make dependencies optional.** If the recommendation service being down means "show popular items instead" rather than "return 500," it's no longer in your serial chain. A *hard* dependency is one whose failure fails your request; a *soft* one is one you can carry on without. Converting hard dependencies into soft ones is often the cheapest availability improvement available.
 
 ## Redundancy adds nines
 
@@ -67,9 +67,9 @@ Parallel redundancy works the opposite way — you fail only if *all* replicas f
 
 Redundancy is spectacularly effective on paper. In reality it's limited by three things:
 
-- **Correlated failure.** Two nodes in the same rack share a power supply and a switch. Same AZ shares utility power and cooling. Same region shares a control plane. The math above assumes independence, and independence is exactly what you're paying for when you spread across AZs and regions.
+- **Correlated failure.** Two nodes in the same rack share a power supply and a switch. Same AZ shares utility power and cooling. Same region shares a control plane — the cloud provider's own management systems that start machines, route traffic and apply config. The math above assumes independence, and independence is exactly what you're paying for when you spread across AZs and regions.
 - **The failover mechanism itself.** If detecting failure takes 30 s and promoting a replica takes 60 s, you have a 90-second outage no matter how many replicas exist. Failover time frequently dominates the availability calculation.
-- **Shared fate through software.** A bad deploy, a poisoned cache entry, or a config change hits every replica simultaneously. This is why staged rollouts and canaries matter more than replica count for real-world availability.
+- **Shared fate through software.** A bad deploy, a poisoned cache entry, or a config change hits every replica simultaneously. This is why staged rollouts and canaries (releasing a change to a small slice of servers first and watching for trouble before going wider) matter more than replica count for real-world availability.
 
 :::goat Say this about correlated failure
 "Three replicas gives me six nines *if failures are independent* — but they're not. In one AZ they share power and network, so I'd place them across three AZs. That drops the correlated-failure risk to region-level events, which is where I'd stop unless the SLA requires multi-region." Naming the independence assumption and then attacking it is a distinctly senior move.
@@ -79,7 +79,7 @@ Redundancy is spectacularly effective on paper. In reality it's limited by three
 
 These get used interchangeably and shouldn't be:
 
-- **SLI (Indicator)** — the actual measurement. "Proportion of HTTP requests returning non-5xx in under 300 ms."
+- **SLI (Indicator)** — the actual measurement. "Proportion of HTTP requests returning non-5xx (not a server error) in under 300 ms."
 - **SLO (Objective)** — your internal target for that indicator. "99.9% over a rolling 28 days." This is what engineering builds toward.
 - **SLA (Agreement)** — the contract with customers, including **penalties**. Typically set *looser* than the SLO, deliberately, so you breach your internal target long before you owe anyone money.
 
@@ -101,9 +101,9 @@ If your SLO is 99.9%, you have implicitly authorized **0.1% unreliability** — 
 What this changes:
 
 - **Budget remaining → ship faster.** Risky migrations, aggressive experiments, faster rollouts.
-- **Budget exhausted → freeze features**, work reliability until the window resets.
+- **Budget exhausted → freeze features**, and work on reliability until the window resets.
 
-This converts the perennial argument between "move fast" and "keep it stable" into arithmetic. Error budgets are the concrete answer to "how do you balance velocity and reliability?" — they convert a values argument into an arithmetic one.
+This converts the perennial argument between "move fast" and "keep it stable" into arithmetic. Error budgets are the concrete answer to "how do you balance velocity and reliability?" — instead of debating opinions, you check how much budget is left.
 
 ## MTBF, MTTR, and where to spend
 
@@ -122,7 +122,7 @@ Both levers work, but they cost very differently. Halving your failure rate typi
    MTBF 90 days, MTTR 60 min   → 99.95%
 ```
 
-**Cutting MTTR from 60 to 5 minutes bought two nines without preventing a single failure.** That's why mature organizations obsess over rollback speed, feature flags, and one-click failover: it's the highest-leverage reliability work available.
+**Cutting MTTR from 60 to 5 minutes bought two nines without preventing a single failure.** That's why mature organizations obsess over rollback speed, feature flags (switches that turn a feature off without a deploy), and one-click failover: it's the highest-leverage reliability work available.
 
 ## Availability vs durability
 
@@ -131,16 +131,19 @@ Frequently conflated; completely different.
 - **Availability** — can I reach the data *right now*?
 - **Durability** — will the data still exist later?
 
-S3-class object storage advertises ~99.999999999% (eleven nines) durability but ~99.99% availability. Translation: the service may be briefly unreachable, but your bytes are not going to be lost. Those are different guarantees achieved by different mechanisms — durability by erasure coding and multi-AZ replication, availability by request routing and capacity.
+S3-class object storage advertises ~99.999999999% (eleven nines) durability but ~99.99% availability. Translation: the service may be briefly unreachable, but your bytes are not going to be lost. Those are different guarantees achieved by different mechanisms. Durability comes from erasure coding (splitting each file into pieces plus extra parity pieces, so it can be rebuilt even if several pieces are lost) and multi-AZ replication. Availability comes from request routing and capacity.
 
-The interview-relevant version: **a system can be unavailable and lose nothing, or available and lose data.** Async replication with fast failover gives you high availability and a window of data loss (your RPO). Sync replication gives durability at the cost of write latency and availability during partitions.
+The interview-relevant version: **a system can be unavailable and lose nothing, or available and lose data.** Two ways to copy data to a replica show the trade:
+
+- **Async replication** — the primary confirms a write before the replica has it. With fast failover you get high availability, but if the primary dies, the last few writes that hadn't reached the replica are lost. That window of loss is your RPO (below).
+- **Sync replication** — the primary waits for the replica to confirm before saying "done". Nothing confirmed is ever lost, at the cost of slower writes, and of availability when the replica can't be reached.
 
 ## RPO and RTO
 
 The two numbers that define your disaster recovery posture, and worth naming explicitly:
 
 - **RPO (Recovery Point Objective)** — how much data you can afford to lose, measured in time. RPO = 5 min means async replication with ≤5 min lag, or 5-minute backups.
-- **RTO (Recovery Time Objective)** — how long recovery may take. RTO = 1 min rules out restoring from backup; you need a hot standby.
+- **RTO (Recovery Time Objective)** — how long recovery may take. RTO = 1 min rules out restoring from backup; you need a hot standby — a copy already running and up to date, ready to take over.
 
 | Strategy | RPO | RTO | Relative cost |
 |---|---|---|---|
@@ -150,6 +153,8 @@ The two numbers that define your disaster recovery posture, and worth naming exp
 | Async replica, auto failover | seconds | <1 min | ★★★★ |
 | Sync replica (multi-AZ) | 0 | seconds | ★★★★★ |
 | Multi-region active-active | 0 | ~0 | ★★★★★★ |
+
+*WAL shipping* means continuously copying the database's change journal (its write-ahead log) to another machine, so you can replay it on top of the last backup and lose only minutes.
 
 Asking "what's the acceptable RPO here?" instead of asserting a replication strategy is a small move that reads very well: it shows you know the answer depends on the business, not the technology.
 
@@ -162,7 +167,7 @@ Worth knowing, because it redirects where you focus in a design discussion. Acro
 3. **Capacity / traffic** — organic spikes, retry storms, [cascading failure](../03-distributed/backpressure.html).
 4. **Hardware / infrastructure** — the one people design for most and which causes the fewest incidents.
 
-The implication is uncomfortable and worth saying out loud: **redundancy protects against the rarest cause.** Deploy safety, gradual rollouts, and fast rollback protect against the most common one. A design answer that includes "canary deploys with automated rollback on SLO regression" addresses more real-world downtime than a third replica does.
+The implication is uncomfortable and worth saying out loud: **redundancy protects against the rarest cause.** Deploy safety, gradual rollouts, and fast rollback protect against the most common one. A design answer that includes "canary deploys with automated rollback on SLO regression" — ship each change to a few servers first, and undo it automatically if the SLO metrics get worse — addresses more real-world downtime than a third replica does.
 
 :::exercise Do the availability arithmetic
 1. Your service depends on 6 others, each at 99.9%. What is your ceiling before you write any code? How many nines can you honestly promise?

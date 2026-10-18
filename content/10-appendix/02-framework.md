@@ -86,9 +86,9 @@ This is the single highest-value sentence in the first ten minutes. It demonstra
 |---|---|
 | Scale — daily active users, and queries per second | 100K vs 500M users are different systems |
 | Read:write ratio | Decides caching and replication strategy |
-| Latency target | Sub-100ms rules out synchronous cross-region |
+| Latency target | Sub-100ms rules out waiting on another region mid-request — one cross-region round trip can eat most of that budget |
 | Consistency needs | Strong vs eventual — usually varies **per operation** |
-| Availability target | Three vs four nines changes failover requirements |
+| Availability target | Three vs four nines (99.9% vs 99.99%, about 9 hours vs 1 hour of downtime a year) changes failover requirements |
 | Data retention | Drives storage tiering and cost |
 
 Don't recite the list. Ask the two or three that matter for *this* problem, and state assumptions for the rest: "I'll assume 100M DAU and read-heavy at roughly 100:1 — flag if you'd rather different numbers."
@@ -114,11 +114,13 @@ The conclusion is the part that scores. A number with no consequence is wasted t
    GET  /v1/feed?cursor=  → { items[], next_cursor }
 ```
 
-Use **cursor pagination**, not offset — and say why (stable under concurrent inserts, O(1) rather than scanning and discarding).
+Use **cursor pagination**, not offset — and say why. An offset ("skip the first 40") shifts when new posts are inserted, so users see duplicates or miss items, and the database still has to read and throw away those 40 rows. A cursor ("give me items older than this ID") stays correct as new items arrive and jumps straight to the right place in the index.
 
 **Then the data model.** Entities, key fields, and — most importantly — **the partition key with justification**:
 
 > "I'll shard on `user_id`: high cardinality, present in the majority of queries, and it keeps a user's data co-located so a profile page is a single-shard read. The cost is that global queries become scatter-gather, which I'd handle with a separate index."
+
+Decoded: *high cardinality* means there are many distinct user IDs, so data spreads evenly across shards. *Co-located* means all of one user's rows live on the same shard, so one machine can answer a profile page. *Scatter-gather* means a query that isn't about one user ("all posts tagged #cats") has to ask every shard and merge the answers.
 
 Key, reason, named cost, mitigation. That's the shape of every good design statement.
 
@@ -129,7 +131,7 @@ Key, reason, named cost, mitigation. That's the shape of every good design state
 Rules that make a diagram legible:
 - **Label every arrow** — sync or async? What protocol? What data?
 - Keep it to **6–9 components**. More is not better; it's just less depth per box.
-- **Narrate one request end to end.** "A user posts. It hits the LB, routes to the post service, which writes to Cassandra, publishes to Kafka, and the fanout worker picks it up…" This proves the design is coherent rather than a pile of components.
+- **Narrate one request end to end.** "A user posts. It hits the load balancer, routes to the post service, which writes to Cassandra, publishes to Kafka, and the fanout worker picks it up…" This proves the design is coherent rather than a pile of components.
 
 Then **volunteer the weakness**:
 
@@ -176,7 +178,7 @@ Self-critique before being caught reads as ownership. Waiting to be caught reads
 }
 ```
 
-Expect three layers of "why?" Have a floor, and be honest when you reach it: *"I've not operated Spanner myself — my mental model is TrueTime bounds plus Paxos groups per split, but I'd be guessing past that."* That scores **better** than confident invention, which interviewers detect reliably and which makes every other claim suspect.
+Expect three layers of "why?" Know roughly where your real knowledge runs out — your floor — and be honest when you reach it: *"I've not operated Spanner myself — my mental model is TrueTime bounds plus Paxos groups per split, but I'd be guessing past that."* That scores **better** than confident invention, which interviewers detect reliably and which makes every other claim suspect.
 
 ## 40–45 · Wrap up
 
@@ -184,11 +186,11 @@ Don't trail off. Close deliberately:
 
 **Bottlenecks:** "The first thing to break at 10× is the fanout worker pool; I'd shard it by follower ID."
 
-**Failure modes:** walk the diagram and kill one box. "If Redis dies, feeds rebuild from the pull path — slower but functional, which is why I made sure the pull path always works."
+**Failure modes:** walk the diagram and kill one box. (In this design, *push* fanout pre-builds each feed in Redis when a post is written; the *pull* path builds a feed on demand by reading from the accounts a user follows.) "If Redis dies, feeds rebuild from the pull path — slower but functional, which is why I made sure the pull path always works."
 
 **What I'd cut for v1:** "I'd ship with pull-only fanout and add push once we understand the follower distribution. Simpler, and it defers the hardest part until we have data."
 
-**What I'd monitor:** "Fanout consumer lag in time, feed p99, and cache hit rate."
+**What I'd monitor:** "Fanout consumer lag in time, feed p99, and cache hit rate." That is: how far behind the fanout workers are running, how slow the slowest 1% of feed loads are, and what share of reads the cache answers.
 
 That last set is unusual and lands well — it shows you think about running the system, not just drawing it.
 
@@ -203,6 +205,8 @@ The most common failure at senior levels is **over-engineering**. Proposing mult
    < 100M users     sharding, multi-AZ, dedicated services
    > 100M users     multi-region, cells, custom infrastructure
 ```
+
+*Multi-AZ* means spreading servers across several availability zones (separate data centres in one region) so one building failing doesn't take you down. *Cells* are independent, complete copies of the stack, each serving a slice of users, so a bad deploy or outage hits only that slice.
 
 Say the threshold out loud: *"At this scale one Postgres primary handles it. I'd revisit when sustained writes approach 30K/s."* That's a senior signal, not a naive one.
 

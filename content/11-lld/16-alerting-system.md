@@ -85,8 +85,8 @@ Now the parts the textbook skips. Name them, because they're what the interviewe
 
 - **A slow listener blocks the subject.** `publish` calls listeners one by one on the engine's thread. If the router sends an SMS inline, rule evaluation stalls for ten seconds. → Listeners must return quickly; real work goes onto queues (section 5).
 - **An exception in one listener skips the rest** — hence the `try/catch` per listener.
-- **Forgotten listeners leak.** A listener that's never unsubscribed is kept alive forever by the engine's list.
-- **Order isn't a contract.** If the audit log must record an event before it's delivered, that's a requirement to design for, not an accident of list order.
+- **Forgotten listeners leak.** A listener that's never unsubscribed is kept alive forever by the engine's list — the garbage collector can't free it, because the engine still holds a reference. Over time, memory fills with dead listeners that still get called on every event.
+- **Order isn't a contract.** Listeners happen to be called in the order they subscribed, but nothing promises that. If the audit log must record an event before it's delivered, that's a requirement to design for explicitly, not something to rely on from list order.
 
 `CopyOnWriteArrayList` is chosen on purpose: listeners are added rarely and events are published constantly, so copying on the rare write is cheap and publishing never needs a lock.
 
@@ -164,7 +164,7 @@ class Router implements AlertListener {
 Three decisions to point at:
 
 - **A lane per channel.** Slow SMS fills the SMS queue; email and chat don't notice. These are *bulkheads* — the same idea as watertight sections in a ship, from [backpressure](../03-distributed/backpressure.html).
-- **Retries with backoff** for providers that fail now and then.
+- **Retries with backoff** for providers that fail now and then — wait a little before the first retry and longer before each one after, so a struggling provider isn't hammered while it recovers.
 - **A delivery key.** Retrying, or a second copy of the engine raising the same event, can't send the same page twice: `markIfNew` records the key and refuses repeats. That's [idempotency](../03-distributed/idempotency.html) at the notification layer, where it matters most — a duplicate phone call at 3 a.m. is a real cost.
 
 **Notify on changes, not on every check.** The engine evaluates every 30 seconds, but notifications go out only on FIRED and RESOLVED, plus an optional reminder every few hours while an alert stays firing.
@@ -212,7 +212,7 @@ A network switch dies and fifty hosts stop reporting. Fifty alerts, fifty pages,
 
 ## 8 · Threads, in one paragraph
 
-> "Samples arrive on many threads. I shard rules by a hash of their labels so each alert is only ever updated by one evaluator thread — no locks on alert state. Publishing is on that thread too, so listeners must return quickly, which is why the router only enqueues. Delivery runs on per-channel pools, and escalation on a scheduled executor."
+> "Samples arrive on many threads. I shard the rules — split them into groups by a hash of their labels, with one evaluator thread per group — so each alert is only ever updated by one thread. No locks on alert state. Publishing is on that thread too, so listeners must return quickly, which is why the router only enqueues. Delivery runs on per-channel pools, and escalation on a scheduled executor (a thread pool that runs tasks after a delay)."
 
 The general tools are in [Threads and races](concurrency-in-lld.html); the specific trick here is *one owner per alert*, which removes most locking.
 
@@ -237,7 +237,7 @@ Rule: error rate fire above 5%, clear below 2%, hold for 3 minutes. Subscribers:
 
 ```recall
 Q: What are the four sharp edges of the textbook observer pattern?
-A: A slow listener blocks the subject, an exception in one listener skips the rest, forgotten listeners leak, and listener order isn't a contract.
+A: A slow listener blocks the subject, an exception in one listener skips the rest, forgotten listeners leak memory, and you can't rely on the order listeners are called in.
 
 Q: Why does an alert have a PENDING state?
 A: The condition must hold for the rule's duration before it fires, so a one-second spike never pages anyone.

@@ -33,7 +33,7 @@ It's really two systems joined at the hip: an asynchronous processing pipeline (
 
 **Cut:** recommendations (mention it's a separate ML system), live streaming (different architecture — say so), monetization, comments, DRM specifics.
 
-**Clarifying questions:** User-generated (YouTube: many uploads, long tail) or curated catalog (Netflix: few titles, all popular)? These are genuinely different systems. Live or VOD? Global audience?
+**Clarifying questions:** User-generated (YouTube: many uploads, and a long tail — a huge number of videos that each get very few views) or curated catalog (Netflix: few titles, all popular)? These are genuinely different systems. Live, or VOD (video on demand — pre-recorded, watched whenever)? Global audience?
 
 ## 2. Estimation — do this first
 
@@ -137,8 +137,8 @@ A single source file must become many renditions, each chopped into segments.
 **Why chunk-level parallelism matters:** a 2-hour film encoded start to finish takes hours. Split into 500 chunks across 500 workers, it takes minutes. The cuts have to fall on **keyframes** — the occasional complete picture in a video stream, as opposed to the frames in between, which only describe what changed since the last one. Cut anywhere else and the chunk can't be decoded on its own.
 
 **Design properties to call out:**
-- **The pipeline is a DAG**, with steps depending on others. A workflow engine (or a [job scheduler](job-scheduler.html)) tracks state per task.
-- **Every task is idempotent and retriable** — keyed by `(video_id, rendition, chunk_index)`. Workers are spot/preemptible instances, so tasks *will* die mid-run. Designing for that is the point, and it's a large cost saving worth mentioning.
+- **The pipeline is a DAG** (directed acyclic graph): a set of steps where some must wait for others — assembly can't start until every chunk is encoded — and nothing loops back. A workflow engine (or a [job scheduler](job-scheduler.html)) tracks state per task.
+- **Every task is idempotent and retriable** — keyed by `(video_id, rendition, chunk_index)`. Workers are spot/preemptible instances — spare cloud machines rented at a steep discount, which the provider can take back with little warning — so tasks *will* die mid-run. Designing for that is the point: because any task can simply be rerun, you can use these cheap machines, a large cost saving worth mentioning.
 - **Prioritize by predicted popularity.** A major creator's upload should transcode before an unknown user's. Also: publish the 720p rendition as soon as it's ready rather than waiting for 4K, so the video is watchable sooner.
 
 :::goat A cost observation few candidates make
@@ -185,7 +185,7 @@ That design is also the reason the CDN works so well: every quality level of eve
 
 This shape dictates the caching strategy:
 
-- **Hot content** is pushed proactively to edge PoPs before demand (a new release from a major creator). Pre-warming avoids a stampede at release time.
+- **Hot content** is pushed proactively to edge PoPs (points of presence — the CDN's data centres near viewers) before demand, e.g. a new release from a major creator. Pre-warming avoids a stampede at release time, where millions of viewers all miss the empty edge caches at once and all hit the origin.
 - **Warm content** is pulled on demand and cached normally.
 - **Cold content** falls through to origin. Slower first play, and it's a tiny fraction of requests.
 
@@ -193,7 +193,7 @@ This shape dictates the caching strategy:
 
 **ISP-embedded caches** are how the largest platforms actually work: appliances placed *inside* ISP networks, so popular content is served from within the viewer's own ISP. Traffic never crosses the public internet. Mentioning this shows you understand delivery at real scale.
 
-**Cache keys must be immutable** — include the rendition and segment index in the path, never invalidate, and version the whole video if it's re-encoded.
+**Cache keys must be immutable** — a given URL must always mean exactly the same bytes. Include the rendition and segment index in the path, and never invalidate; if the video is re-encoded, give the whole video a new version in its URLs. Invalidating a file across thousands of edge caches is slow and unreliable, whereas a new URL is simply a fresh cache entry.
 
 ## 7. Storage tiering
 
@@ -236,13 +236,13 @@ The view-count point generalizes: **never put a hot counter on the request path.
 |---|---|
 | Transcoding worker dies | Task retried elsewhere; idempotent by `(video, rendition, chunk)`. Spot instances are expected to die. |
 | Transcoding backlog | Videos stay "processing" longer. Prioritize by predicted popularity. Alert on queue age. |
-| CDN PoP fails | Anycast/DNS routes to the next PoP. Users see a brief quality dip while the new cache warms. |
+| CDN PoP fails | Anycast/DNS routes to the next PoP (with anycast, many PoPs share one IP address and the network delivers each viewer to the nearest healthy one). Users see a brief quality dip while the new cache warms. |
 | Origin down | Cached content keeps serving — the vast majority of traffic. Only cold content fails. Graceful degradation by design. |
 | Upload fails mid-transfer | Multipart/resumable upload retries the failed part only. |
 
 **Follow-ups:**
 - *"Live streaming?"* — a different architecture: ingest (RTMP/SRT) → real-time transcode → segment → CDN, with 2–10 s of latency, or WebRTC for sub-second. No pre-processing possible, so encoding must keep up with realtime and you can't retry a failed chunk. Naming the constraint difference is enough.
-- *"DRM?"* — encrypt segments, deliver keys via a license server, per-session key rotation. Note it hurts cacheability if done naively — keys must be per-user, segments must not be.
+- *"DRM?"* — encrypt segments, deliver keys via a license server, per-session key rotation. Note it hurts cacheability if done naively: if each viewer's segments were encrypted separately, no two viewers would fetch the same file and the CDN couldn't cache anything. So encrypt each segment once, identically for everyone, and make only the *license* (the per-viewer permission to get the decryption key) per-user.
 - *"How do you handle a video going viral?"* — it's a cache hit by definition, so the CDN absorbs it. The risk is the *first* minutes before it's cached everywhere; pre-warm on view-velocity signals.
 - *"Cheaper encoding?"* — per-title encoding (analyze complexity and choose bitrates per video rather than a fixed ladder) meaningfully cuts bandwidth for the same perceived quality. A great cost-conscious answer.
 
@@ -280,4 +280,4 @@ A: A viral video would be one hot row taking ~100,000 writes a second. Publish p
 - Two systems: a slow, elastic transcoding DAG and a cached playback path.
 - Chunked, idempotent transcoding on preemptible workers; lazy high renditions save compute.
 - Adaptive bitrate keeps segments static and puts adaptation in the player.
-- Tier storage by age and popularity, keep source masters, never put counters on the hot path.
+- Tier storage by age and popularity, keep source masters, and never update counters synchronously inside a viewer's request.

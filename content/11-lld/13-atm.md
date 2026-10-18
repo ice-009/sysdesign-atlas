@@ -14,7 +14,7 @@ unlocks: Designing a step that must happen on two systems at once — the bank's
 3. Should an ATM check that it can pay out the notes before or after asking the bank to debit?
 :::
 
-An ATM looks like the [vending machine](vending-machine.html) with a card slot. The difference is where the money lives. The vending machine holds the customer's coins in its own escrow. An ATM's money moves in a **bank ledger on another computer**, over a network that can drop at any moment, while the cash sits in the ATM's drawer. Keeping those two in agreement is the whole problem.
+An ATM looks like the [vending machine](vending-machine.html) with a card slot. The difference is where the money lives. The vending machine holds the customer's coins in its own escrow. An ATM's money moves in a **bank ledger** — the bank's own record of every account balance — **on another computer**, over a network that can drop at any moment, while the cash sits in the ATM's drawer. Keeping those two in agreement is the whole problem.
 
 :::tip Practise the dispensing part on LeetCode
 The note-counting piece of this design is **LC 2241 — Design an ATM Machine** (Medium): track how many of each note you hold, and withdraw by taking the largest notes first. Do it after reading section 5.
@@ -124,7 +124,9 @@ This is the heart of the problem. Two things must both happen or neither: the ba
    A "no" at step 1 or 3 means nothing has happened yet.
 ```
 
-The ordering carries the design:
+The three bank calls do different jobs. `authorise` takes the money off the customer's available balance, but provisionally — the bank remembers it can still undo it. `complete` makes that debit final. `reverse` undoes it, putting the money back. Splitting the debit this way is what lets the ATM back out if the cash never comes out.
+
+The order of these steps is the design:
 
 - **Check the drawer first (step 1).** Asking the bank to debit an amount you can't pay out creates work you then have to undo.
 - **Authorise before dispensing (steps 3 → 5).** Never hand out cash the bank hasn't agreed to.
@@ -164,7 +166,7 @@ class Withdrawal extends Transaction {
 
 **The answer:** *"That's what the journal is for. On restart, the machine reads it. Any transaction whose last entry is AUTHORISED with no DISPENSED after it gets reversed with its `txnId`. One that reached DISPENSED but not COMPLETE gets completed. Because every bank call is idempotent by `txnId`, replaying a step that already happened is harmless. And the dispenser counts notes physically, so if the journal and the cassette counts disagree, the ATM goes out of service for a person to check — it never guesses."*
 
-This is the same idea as a [write-ahead log](../04-data/wal-and-durability.html) in a database, and naming that connection reads as senior.
+This is the same idea as a [write-ahead log](../04-data/wal-and-durability.html) in a database: write down what you're about to do *before* doing it, so after a crash you can read the log and finish or undo whatever was half-done. Naming that connection reads as senior.
 :::
 
 ## 5 · Which notes (30–35)

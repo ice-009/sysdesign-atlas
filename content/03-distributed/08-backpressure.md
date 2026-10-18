@@ -44,7 +44,7 @@ The one-line version — "under overload, shed rather than queue" — compresses
 **Mechanisms:**
 
 - **Bounded buffers** that block or reject on full.
-- **TCP flow control** — the original backpressure; the receive window naturally throttles the sender. If you're not reading from a socket, the sender stalls. Free, and often overlooked.
+- **TCP flow control** — the original backpressure. The receiver keeps telling the sender how much free buffer space it has left (the *receive window*), and the sender may not send more than that. If your code stops reading from a socket, the buffer fills, the window drops to zero, and the sender stalls. Free, and often overlooked.
 - **Pull instead of push** — the consumer asks for *N* items and the producer never sends more than were asked for. Flipping the direction of the request makes backpressure structural rather than something you bolt on.
 - **Credit-based flow control** — the consumer hands out a budget of "you may send me 50 more"; each message spends one. Same idea as pull, common in messaging systems.
 - **Blocking calls** — sometimes the simplest correct answer. A blocked thread *is* backpressure, propagating naturally up the call chain.
@@ -70,9 +70,13 @@ Deliberately dropping work you can't complete in time.
 
 The user completing a purchase succeeds while the recommendation carousel silently disappears. That's graceful degradation implemented as a load policy — and it requires product knowledge, which is exactly why it reads as a senior answer.
 
-**Other shedding dimensions:** shed by cost (reject expensive queries first), shed the *oldest* queued requests (they're closest to their deadline and least likely to still be wanted — "LIFO under overload" is counterintuitive and correct), and drop requests whose [deadline](../01-fundamentals/failure-modes.html) has already passed without doing any work at all.
+**Other ways to choose what to shed:**
 
-**Adaptive concurrency limits** are the modern approach: rather than a static "max 500 concurrent requests," measure latency continuously and adjust the limit to keep the system at its throughput knee — essentially TCP congestion control applied to service calls (Netflix's concurrency-limits and Gradient algorithms work this way). Naming this is a nice depth signal, because static limits are always wrong at some point.
+- **By cost** — reject expensive queries (a full-text search across a year of data) before cheap ones (fetch one record by ID).
+- **Oldest first** — shed the requests that have been queued longest. They're closest to their deadline, and their users may already have given up. This means serving the queue newest-first — "LIFO (last in, first out) under overload" — which is counterintuitive and correct.
+- **Already expired** — drop requests whose [deadline](../01-fundamentals/failure-modes.html) has already passed without doing any work at all.
+
+**Adaptive concurrency limits** are the modern approach. Rather than a static "max 500 concurrent requests", measure latency continuously and adjust the limit automatically. The target is the *throughput knee* — the load level where adding more concurrent requests stops increasing throughput and only increases latency. If latency starts climbing, lower the limit; if latency is flat, try raising it. This is essentially TCP congestion control applied to service calls (Netflix's concurrency-limits and Gradient algorithms work this way). Naming this is a nice depth signal, because a static limit that's right today will be wrong after the next deploy or hardware change.
 
 ## Circuit breakers
 
@@ -102,15 +106,15 @@ Protect *yourself* from a failing dependency. Without one, calls to a dead servi
 - **Require a minimum volume.** 2 failures out of 3 calls is noise, not a signal.
 - **Breakers need fallbacks.** An open breaker must produce *something* — cached data, a default, a degraded response. A breaker that just returns errors faster has only changed your failure's latency.
 - **Scope them per dependency, and often per endpoint.** One slow endpoint on a service shouldn't take out calls to its healthy ones.
-- **Pair with [bulkheads](../01-fundamentals/failure-modes.html)** — separate connection/thread pools per dependency, so exhaustion is contained even before the breaker trips.
+- **Pair with [bulkheads](../01-fundamentals/failure-modes.html)** — separate connection/thread pools per dependency. If the payments service hangs, it can tie up at most its own 20 threads; calls to search and profile still have theirs. That contains the damage even before the breaker trips.
 
 ## Retries: the amplifier
 
 Retries interact badly with overload and deserve explicit attention, because they are the most common way a small problem becomes an outage.
 
-- **Exponential backoff with full jitter.** Without jitter, clients that failed together retry together, producing synchronized load waves against an already-struggling service.
+- **Exponential backoff with full jitter.** *Exponential backoff* doubles the wait after each failure (1 s, 2 s, 4 s…). *Full jitter* means waiting a random time between zero and that value instead of exactly that value. Without jitter, clients that failed together retry together, producing synchronized load waves against an already-struggling service.
 - **Retry budgets.** Cap retries as a *share of total traffic* — say, no more than 10% of the requests you send may be retries. When everything is failing, that budget is exhausted immediately and retries simply stop, instead of doubling the load on a service that's already drowning. Far more robust than per-request limits, which still allow fleet-wide amplification.
-- **Retry at one layer only.** Client 3× → gateway 3× → service 3× = **27 database queries per user action**.
+- **Retry at one layer only.** Retries multiply when stacked: each of the client's 3 attempts makes the gateway try 3 times, and each of those makes the service try 3 times. Client 3× → gateway 3× → service 3× = **27 database queries per user action**.
 - **Never retry on 4xx.** A bad request stays bad. Retry only on timeouts, 5xx, and connection failures.
 - **Don't retry when the circuit is open.** The breaker already knows.
 

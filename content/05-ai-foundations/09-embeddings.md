@@ -49,6 +49,8 @@ Nearly all modern text embeddings come from **contrastive learning**, which trai
    translation pairs, or two crops of the same image.
 ```
 
+In words: the loss is small when the anchor scores much higher against its positive than against any negative, and large otherwise. τ is a temperature, as in sampling — smaller τ punishes near-misses more sharply.
+
 :::goat Why in-batch negatives made this work
 Explicitly collecting hard negatives for every anchor is expensive. The trick that unlocked scale: within a training batch, treat **every other example's positive as a negative** for this anchor. A batch of 1,024 gives you 1,023 free negatives per example.
 
@@ -67,7 +69,7 @@ This is why embedding models train with enormous batch sizes, and why batch size
 | **Dot product** | `a·b` | Angle *and* magnitude; magnitude can encode importance or popularity |
 | **Euclidean (L2)** | `‖a − b‖` | Distance in space |
 
-For **normalised** vectors (‖v‖ = 1), all three are monotonically equivalent — ranking by one ranks identically by the others, since `‖a−b‖² = 2 − 2(a·b)`. Most embedding models emit normalised vectors precisely so that this holds and any index works.
+For **normalised** vectors — rescaled so every vector has length 1 (‖v‖ = 1) — all three are equivalent for ranking: sorting results by one gives exactly the same order as sorting by the others, since `‖a−b‖² = 2 − 2(a·b)`. Most embedding models emit normalised vectors precisely so that this holds and any index works.
 
 **Cosine is the default** because embedding magnitude usually reflects nothing you care about — text length, token frequency — rather than semantic strength. Dot product is preferred in recommendation systems, where you *want* magnitude to encode popularity so that popular items rank higher for equally-relevant matches.
 
@@ -95,13 +97,15 @@ Typical text embeddings are 384 to 4,096 dimensions. The choice is a direct cost
    1,536 dims  × 4 bytes  =  6.1 KB/doc  →  614 GB
    3,072 dims  × 4 bytes  = 12.3 KB/doc  →  1.2 TB
 
-   HNSW index overhead adds roughly 1.5-2× on top.
+   HNSW index overhead adds roughly 1.5-2× on top
+   (HNSW: the usual graph-based index for nearest-neighbour
+   search, which stores neighbour links for every vector).
 
    → 3,072 dims at 100M docs is ~2 TB of RAM for the index.
      384 dims is ~300 GB. Same corpus, 6.5× the infrastructure.
 
    Query cost scales with dimension too: every distance
-   computation is O(d).
+   computation is O(d) — twice the dimensions, twice the work.
 ```
 :::
 
@@ -116,7 +120,7 @@ Typical text embeddings are 384 to 4,096 dimensions. The choice is a direct cost
    → near-full quality at a small fraction of the index cost
 ```
 
-Quantizing the vectors themselves stacks on top: `float32 → int8` is 4× smaller with small recall loss; binary embeddings (1 bit per dimension, Hamming distance) are 32× smaller and fast enough to brute-force, typically used as a first-stage filter.
+Quantizing the vectors themselves stacks on top: `float32 → int8` is 4× smaller with small recall loss; binary embeddings (1 bit per dimension, compared by Hamming distance — the count of bits that differ) are 32× smaller and fast enough to compare against every stored vector directly, with no index. They're typically used as a first-stage filter.
 
 ## What embeddings are bad at
 
@@ -124,11 +128,11 @@ Understanding the failure modes matters more than understanding the successes, b
 
 **Negation.** "Documents about cats" and "documents not about cats" embed close together. The word "not" barely moves the vector. This breaks a surprising number of real queries.
 
-**Exact identifiers.** Order number `SKU-99381`, an error code, a person's name, a version string. These need lexical matching; embeddings treat them as approximately-similar-looking strings. This is the single strongest argument for **hybrid search** — combining BM25 with dense retrieval — covered in [retrieval architecture](../07-ai-systems/retrieval-architecture.html).
+**Exact identifiers.** Order number `SKU-99381`, an error code, a person's name, a version string. These need lexical matching — matching the exact characters. Embeddings treat them as approximately-similar-looking strings, so `SKU-99381` and `SKU-99318` can land almost on top of each other. This is the single strongest argument for **hybrid search** — combining BM25 (classic keyword scoring) with dense retrieval (embedding search) — covered in [retrieval architecture](../07-ai-systems/retrieval-architecture.html).
 
-**Numeric and temporal comparison.** "Orders over $500" or "articles from last week" are filter predicates, not similarity questions. They belong in metadata filters.
+**Numeric and temporal comparison.** "Orders over $500" or "articles from last week" are filter predicates — yes/no conditions on a field like `price > 500` — not similarity questions. An embedding has no reliable notion of "greater than", so these belong in metadata filters stored alongside the vectors.
 
-**Long documents.** A single vector for a 50-page document averages everything into mush. This is why chunking exists, and why chunk size is one of the most consequential parameters in a retrieval system.
+**Long documents.** A single vector for a 50-page document averages everything into mush: a query matching one paragraph is drowned out by the other 49 pages. This is why chunking exists — splitting documents into passages of a few hundred tokens, each embedded separately — and why chunk size is one of the most consequential parameters in a retrieval system.
 
 **Domain shift.** A model trained on web text will underperform on legal contracts, medical notes, or your internal jargon. Fine-tuning on in-domain pairs is usually the single largest available quality improvement.
 
@@ -157,8 +161,8 @@ Design for this from the start:
 
 - **Version every vector** with the model that produced it.
 - **Build the new index alongside the old**, dual-write new documents to both.
-- **Shadow-evaluate** the new index on real traffic before switching.
-- **Cut over atomically** per index, never per document.
+- **Shadow-evaluate** the new index on real traffic before switching: run real queries against it in the background and compare its results with the old index's, without showing them to users.
+- **Cut over atomically** per index, never per document. A half-migrated index would hold vectors from two incomparable models, and every search over it would be partly meaningless.
 - **Keep the source text**, always. If you only stored vectors, you cannot re-embed at all — a genuinely unrecoverable position that people do get into.
 
 :::goat Ask "how do we re-embed?" on day one

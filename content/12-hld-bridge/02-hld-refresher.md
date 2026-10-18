@@ -86,8 +86,8 @@ The full tables are in [the cheat sheet](../appendix/cheat-sheet.html).
 | Component | Use it when | The trade-off to say out loud |
 |---|---|---|
 | **Load balancer** | Always, in front of any group of servers | Simple ones just forward traffic; smarter ones can route by URL and handle HTTPS. Health checks decide what counts as "alive" |
-| **Cache** | Lots of reads, and slightly stale data is fine | Knowing when to throw it away is the hard part. Name the pattern and always set an expiry |
-| **CDN** | Images, video, anything static, users spread out | Cheap speed win; changes take time to propagate. Put a version in the URL rather than trying to purge |
+| **Cache** | Lots of reads, and slightly stale data is fine | Knowing when to throw it away is the hard part. Name the pattern (e.g. cache-aside: read the cache, on a miss load from the database and store it) and always set an expiry |
+| **CDN** | Images, video, anything static, users spread out | Cheap speed win; changes take time to reach every CDN location. Put a version in the URL (`logo.v42.png`) so a new file is simply a new URL, rather than trying to purge the old one everywhere |
 | **SQL database** | Related data, transactions, queries you haven't thought of yet. The default | One machine takes all the writes. Read copies add read capacity but lag slightly behind |
 | **NoSQL** | You know exactly how you'll read it, and there's a lot of it | You give up joins and flexible queries for easy growth. Design the table around the one query |
 | **Splitting data (sharding)** | Past one machine's storage or write limit | Queries spanning machines get hard. Pick the split key for even spread *and* for the queries you'll run |
@@ -122,11 +122,11 @@ Have a paragraph ready on each.
 
 **1 · Caching.** Look in the cache first, fall back to the database, and put the answer in the cache — with an expiry. Say what you cache, where, and how it gets thrown away. Name the two hard cases: **a stampede** (a popular item expires and a thousand requests hit the database at once — let one of them do the work while the rest wait) and **a hot key** (one item so popular it overloads a single cache node — copy it to several). See [Caching](../building-blocks/caching.html).
 
-**2 · Splitting the data.** Say the key and why. Splitting by ranges lets you scan but creates hot spots; splitting by hash spreads evenly but kills range queries; [consistent hashing](../building-blocks/consistent-hashing.html) makes adding machines cheap. Always mention the celebrity problem and one fix.
+**2 · Splitting the data.** Say the key and why. Splitting by ranges (users A–F on machine 1, G–M on machine 2…) lets you read a range in order, but popular ranges become hot spots — if you split by date, every new write lands on the "today" machine. Splitting by a hash of the key spreads data evenly, but neighbouring keys end up on different machines, so "everything between X and Y" means asking all of them. [Consistent hashing](../building-blocks/consistent-hashing.html) makes adding machines cheap. Always mention the celebrity problem — one key (a famous account) getting so much traffic that its machine is overloaded however well the rest is spread — and one fix, such as copying that key's data to several machines.
 
 **3 · Freshness.** Where do you need the absolute truth, and where is slightly-behind fine? The good answer is per operation, not per system: "the booking write must be exact — it's one conditional update on one row; the seat map can be a second out of date, and the screen says so." See [CAP and PACELC](../fundamentals/cap-pacelc.html).
 
-**4 · Failure.** For each major box: what happens when it dies, and what does the user see? Cache down → slower, and the database takes the load. Queue backed up → things happen late, not never. Whole region down → fail over, and say how much data you'd lose. Retries need spacing, randomness and a way to detect duplicates, or your retries become the outage.
+**4 · Failure.** For each major box: what happens when it dies, and what does the user see? Cache down → slower, and the database takes the load. Queue backed up → things happen late, not never. Whole region down → fail over, and say how much data you'd lose. Retries need spacing (wait longer after each failure), randomness (so thousands of clients don't all retry in the same instant) and a way to detect duplicates (so a retried payment isn't charged twice). Without these, a brief failure makes every client retry at once, and that wave of retries keeps the struggling service down — the retries become the outage.
 
 **5 · Ten times the traffic.** Name the first thing to break and the fix. This is the closing question, and candidates fumble it because they never worked out which box is nearest its limit.
 
@@ -144,7 +144,7 @@ Have a paragraph ready on each.
 >
 > **Design.** CDN → load balancer → stateless servers → Redis (code → URL, roughly 99% hit rate, because a few links get most of the traffic) → the split store. Writes go to the store and populate the cache.
 >
-> **Deep dive: making codes.** Three options. Random seven characters with a uniqueness check — 3.5 trillion possibilities, but a read before every write. A counter converted to base 62 — compact, but guessable and it needs one shared counter. Or give each server a block of numbers in advance — no coordination per request, small gaps when a server restarts. I'd take the pre-allocated blocks with a random suffix.
+> **Deep dive: making codes.** Three options. Random seven characters with a uniqueness check — 3.5 trillion possibilities, but a read before every write. A counter converted to base 62 (digits plus lower- and upper-case letters, so a short code covers a huge range) — compact, but guessable and it needs one shared counter. Or give each server a block of numbers in advance — no coordination per request, small gaps when a server restarts. I'd take the pre-allocated blocks with a random suffix.
 >
 > **Failure and growth.** If the cache dies, all 300,000 reads a second hit the store — so keep a small local cache on each server and a circuit breaker. Records never change once written, so copies are trivially consistent. At ten times the traffic the limit is cache memory, and the fix is more cache nodes.
 

@@ -77,7 +77,7 @@ All three attack the same problem: the thing you should match against and the th
 
 ## Hybrid search
 
-Two kinds of search, with complementary blind spots. **Dense** retrieval is the embedding-based kind — it matches meaning, and [it's bad](../05-ai-foundations/embeddings.html) at exact identifiers, rare words, and negation. **Lexical** retrieval is old-fashioned keyword matching — it nails exactly those and fails at synonyms and paraphrase.
+Two kinds of search, with complementary blind spots. **Dense** retrieval is the embedding-based kind — it matches meaning, and [it's bad](../05-ai-foundations/embeddings.html) at exact identifiers, rare words, and negation. **Lexical** retrieval is old-fashioned keyword matching, usually scored with **BM25** (the standard formula that ranks documents by how often they contain the query's words, weighting rare words more). It nails exactly those cases and fails at synonyms and paraphrase.
 
 **Hybrid** means running both and combining the results, which is why it's the default in serious systems.
 
@@ -122,7 +122,7 @@ Hybrid retrieval is close to free to add and reliably improves recall. It should
 
 ## Reranking
 
-First-stage retrieval must be fast over millions of documents, so it uses a **bi-encoder** — query and document embedded independently, compared by distance. That independence is what allows precomputation, and it's also the quality limitation: the model never sees the query and document together.
+First-stage retrieval must be fast over millions of documents, so it uses a **bi-encoder** — query and document embedded independently, compared by distance. That independence is what allows precomputation: a document's embedding doesn't depend on the query, so you can embed every document once, ahead of time, and at query time embed only the query. It's also the quality limitation: the model never sees the query and document together, so it can't notice, say, that the document answers a slightly different question.
 
 ```diagram
    BI-ENCODER (retrieval)           CROSS-ENCODER (reranking)
@@ -136,11 +136,11 @@ First-stage retrieval must be fast over millions of documents, so it uses a **bi
                                        more accurate
 ```
 
-The two-stage pattern: retrieve 100 candidates with the fast bi-encoder, rerank them with the slow cross-encoder, keep the top 10. Recall from stage one, precision from stage two.
+The two-stage pattern: retrieve 100 candidates with the fast bi-encoder, rerank them with the slow cross-encoder, keep the top 10. Stage one supplies recall — its job is just to get the right document somewhere into the 100. Stage two supplies precision — its job is to move that document to the top.
 
 **Rerankers are usually the highest return per unit of effort in a RAG system.** They routinely move retrieval precision by 10–30 points and require no index changes, no re-embedding, and no retraining — you add a model call on 100 documents.
 
-The cost: 100 documents at ~20 ms each is 2 seconds serially, so batch them, and consider a smaller reranker or fewer candidates if latency is tight. **ColBERT** sits between the two — token-level late interaction, more accurate than a bi-encoder and much faster than a cross-encoder — at the cost of a considerably larger index.
+The cost: 100 documents at ~20 ms each is 2 seconds serially, so batch them, and consider a smaller reranker or fewer candidates if latency is tight. **ColBERT** sits between the two. It uses **late interaction**: it precomputes an embedding for every *token* of each document (not one per document), and at query time compares each query token against those token embeddings. That's more accurate than a bi-encoder and much faster than a cross-encoder, at the cost of a considerably larger index — one vector per token instead of one per chunk.
 
 ## Query transformation
 
@@ -199,7 +199,7 @@ Without this set, RAG development is guesswork — people change the chunk size,
 |---|---|---|
 | Chunk boundary splits the answer | Answers are half-right | Overlap, structural chunking, small-to-big |
 | Query and corpus vocabulary differ | Nothing relevant retrieved | Hybrid search, query expansion, fine-tuned embeddings |
-| Retrieval returns near-duplicates | 10 chunks say the same thing | Dedupe; MMR for diversity |
+| Retrieval returns near-duplicates | 10 chunks say the same thing | Dedupe; MMR (maximal marginal relevance — pick each next result for being relevant *and* unlike those already picked) |
 | Model ignores the context | Answer contradicts a retrieved passage | Reorder, reduce count, prompt for citations |
 | Stale index | Confidently outdated answers | Freshness SLA, show document dates |
 | No relevant documents exist | Confident fabrication | Score threshold plus an explicit "I don't know" path |

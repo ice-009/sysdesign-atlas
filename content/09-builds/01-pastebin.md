@@ -91,7 +91,7 @@ CREATE INDEX ON pastes (expires_at) WHERE expires_at IS NOT NULL;
 **How far this goes:** comfortably to ~1,000 writes/s and tens of thousands of reads/s on one well-specified Postgres box with a read replica. That covers the entire lifetime of most products.
 
 :::goat Say the threshold out loud
-"One Postgres instance handles this. I'd revisit when sustained writes approach ~30K/s, or when the table outgrows what fits in the buffer pool. Both of those are a long way from where this product starts." Naming when you'd change your mind is the senior move — it shows the choice was deliberate rather than default.
+"One Postgres instance handles this. I'd revisit when sustained writes approach ~30K/s, or when the table outgrows what fits in the buffer pool (the RAM the database uses to keep hot table and index pages). Both of those are a long way from where this product starts." Naming when you'd change your mind is the senior move — it shows the choice was deliberate rather than default.
 :::
 
 ## Phase 2 — Reads outgrow the database
@@ -154,7 +154,7 @@ The content is **immutable** — once a paste is created it never changes. That'
 
 **Because content is immutable, there is no invalidation problem.** Set a long TTL and never think about it again. Compare this to [caching](../building-blocks/caching.html) a mutable resource, where invalidation is the hard part — immutability is what buys you the simplicity.
 
-**Add a CDN** in front for the read path. A paste is a static document; edge caching removes most traffic from your origin entirely. Version the URL by `short_code` (which never changes content) so you can cache aggressively.
+**Add a CDN** in front for the read path. A CDN is a network of cache servers close to users. A paste is a static document, so those edge servers can answer most requests themselves, and most traffic never reaches your own servers (the *origin*) at all. Because a given `short_code` always points to the same content, its URL never needs a version number or a cache purge — you can tell the CDN to cache it for a very long time.
 
 ## Phase 3 — Storage outgrows the database
 
@@ -181,7 +181,7 @@ Keep small pastes (say under 4 KB) inline in the database — the extra round tr
 Three fixes, in increasing sophistication:
 
 1. **Batch the delete.** `DELETE ... LIMIT 10000` in a loop with a pause. Simple, effective, and enough for most systems.
-2. **Lazy expiry.** Check `expires_at` on read and treat expired pastes as absent. Physical cleanup becomes a background concern rather than a correctness one.
+2. **Lazy expiry.** Check `expires_at` on read and treat expired pastes as absent. Users stop seeing an expired paste the moment it expires, even if its row is still on disk. Actually deleting the row can then happen whenever it's convenient — it only saves space; it no longer affects what users see.
 3. **Partition by expiry month.** Store each month's pastes in its own physical table (a *partition*) behind one logical table. Deleting a month is then just dropping that table — the database updates one piece of bookkeeping instead of visiting 40 million rows. Instant, and nothing gets locked. This is the right answer at large scale.
 
 Combine 2 and 3: lazy expiry makes correctness immediate, partition drops make cleanup free.
@@ -197,7 +197,7 @@ Rehearse these. Each is a choice, a rejected alternative, and the deciding const
 | Cache with long TTL | Short TTL + invalidation | Content is immutable, so staleness is impossible. |
 | Metadata in SQL, content in object storage | All-in-database | 500 GB of TEXT destroys backup times and buffer pool efficiency. |
 | Lazy expiry + partition drops | Nightly bulk DELETE | Bulk deletes lock the table; partition drops are instant. |
-| 302 redirects (if shortening) | 301 | Preserves the ability to disable abusive pastes. |
+| 302 redirects (if shortening) | 301 | Browsers cache a 301 permanently, so you could never take the link back. A 302 sends every click through you, so you can still disable an abusive paste. |
 
 ## What you'd cut for v1
 
@@ -209,7 +209,7 @@ You will not get 45 minutes on Pastebin — it's a warm-up. Compress it:
 
 > "This is read-heavy with immutable content, which makes it unusually cacheable. I'd start with one Postgres instance and a Redis cache, with content in object storage once average paste size makes the table unwieldy. IDs come from a database sequence, base62-encoded — no need for Snowflake without sharding. The interesting problems are expiry at scale, where I'd use lazy checks plus partition drops rather than bulk deletes, and the viral-paste case, which the CDN absorbs because the content never changes."
 
-Ninety seconds, and it covers storage, caching, IDs, expiry, and the hot-key case. Then ask what they'd like to go deeper on.
+Ninety seconds, and it covers storage, caching, IDs, expiry, and the hot-key case (one paste getting a huge share of all traffic). Then ask what they'd like to go deeper on.
 
 ## Next
 

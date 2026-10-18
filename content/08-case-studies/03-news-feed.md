@@ -14,7 +14,7 @@ prereqs: [caching, sharding, message-queues]
 :::
 
 :::interview Why this question
-It's the most common hard prompt at Meta and appears everywhere else. The whole design turns on one decision — how the feed is materialized — and every other choice is downstream of it. Get to that decision fast; don't spend 15 minutes on the write path for posts.
+It's the most common hard prompt at Meta and appears everywhere else. The whole design turns on one decision — how the feed is materialized (whether each user's feed is computed ahead of time and stored, or assembled fresh when they open it) — and every other choice is downstream of it. Get to that decision fast; don't spend 15 minutes on the write path for posts.
 :::
 
 ## 1. Requirements
@@ -65,7 +65,7 @@ It's the most common hard prompt at Meta and appears everywhere else. The whole 
    POST /v1/users/{id}/follow                     → 204
 ```
 
-Use **cursor pagination**, not offset. Offset pagination on a feed that's constantly gaining items shows duplicates and skips as you scroll — the cursor encodes a position (post ID / timestamp) and is stable and O(1).
+Use **cursor pagination**, not offset. Offset pagination means "give me items 21–40". On a feed that's constantly gaining items, that breaks: if 3 new posts arrive while you read page 1, everything shifts down by 3, so page 2 starts with 3 posts you've already seen. The cursor instead encodes a position — "posts older than post ID 98231" — which stays correct no matter what is added above it, and the database can jump straight to it (O(1)) instead of counting past every earlier item.
 
 ## 4. The core decision: fanout
 
@@ -105,7 +105,7 @@ Store posts once. At feed load, query the posts of everyone the user follows and
 
 **Pros:** writes are O(1) — one insert. No wasted work, no celebrity problem at all.
 
-**Cons:** reads are expensive — a 200-way scatter-gather on every feed load, at 750K reads/s. And feed load is the most frequent, most latency-sensitive operation in the product. This is precisely backwards for the ratio.
+**Cons:** reads are expensive — a 200-way scatter-gather (send 200 queries out in parallel, one per followee, then wait for and combine all the answers) on every feed load, at 750K reads/s. And feed load is the most frequent, most latency-sensitive operation in the product. Reads outnumber writes 25:1, yet this puts all the work on the read side — precisely backwards.
 
 ### The hybrid (the answer)
 
@@ -133,6 +133,8 @@ Store posts once. At feed load, query the posts of everyone the user follows and
 
 :::goat Say the threshold reasoning out loud
 "I'd set the boundary around 10,000 followers, but the real point is it's a tunable knob balancing fanout write cost against read-time merge cost. I'd measure the distribution — follower counts follow a power law, so the vast majority of accounts are far below any reasonable threshold, meaning we get cheap reads for nearly everyone while capping worst-case write amplification."
+
+(A **power law** here means a tiny number of accounts have enormous follower counts while almost everyone has very few. **Write amplification** is how many writes one action turns into — one post becoming 100M feed writes is the extreme case.)
 :::
 
 ## 5. Storage design
@@ -190,13 +192,13 @@ That calculation — and the decision to materialize only active users — is ex
 
 **Why fanout is async via Kafka:** the user's post must return in ~50 ms. Fanning out to 200 followers takes longer than that, and the user doesn't need it to have happened. Publishing an event and returning immediately is the right call — and it gives you retry and buffering for free.
 
-**Hydration** is the step that is easy to overlook: the feed cache holds only post IDs. Rendering needs post text, author name and avatar, like/comment counts, and whether *this* user liked it. That's a multi-get against several services — batch it, cache it, and be aware this is where [tail latency amplification](../01-fundamentals/latency-throughput.html) bites.
+**Hydration** is the step that is easy to overlook: the feed cache holds only post IDs. Rendering needs post text, author name and avatar, like/comment counts, and whether *this* user liked it. That's a multi-get against several services — batch it, cache it, and be aware this is where [tail latency amplification](../01-fundamentals/latency-throughput.html) bites: a feed page has to wait for the *slowest* of its many lookups, so even if each service is slow only 1% of the time, a page that makes 20 lookups is slow far more often than 1%.
 
 ## 7. Deep dives
 
 ### Fanout worker throughput
 
-2M feed-writes/s sounds alarming; it's a pipelined Redis `ZADD` workload.
+2M feed-writes/s sounds alarming, but each one is a tiny Redis `ZADD` (add one item to a sorted set), and they can be **pipelined**: send hundreds of commands in one network trip instead of waiting for a reply after each.
 
 ```diagram
    Per post: look up followers (1 read), then N sorted-set adds
@@ -205,13 +207,13 @@ That calculation — and the decision to materialize only active users — is ex
                           estimate plus headroom ✓
 ```
 
-Partition fanout work by **follower ID** so each worker writes to a known set of Redis shards, which keeps pipelines full.
+Partition fanout work by **follower ID** so each worker writes to a known set of Redis shards. A worker then has many writes queued for the same shard and can send them together in large batches, instead of many small batches scattered across every shard.
 
 ### Ordering and consistency
 
 Feeds are eventually consistent, and that's fine — except for one case users *do* notice: **their own posts**. A user who posts and doesn't immediately see it in their feed reports a bug.
 
-Fix with a targeted [read-your-writes](../01-fundamentals/consistency-models.html): merge the user's own recent posts from the primary store into their feed at read time. Cheap, and it solves the only staleness anyone perceives.
+Fix with a targeted [read-your-writes](../01-fundamentals/consistency-models.html) guarantee (you always see your own changes, even if others see them later): merge the user's own recent posts from the primary store into their feed at read time. Cheap, and it solves the only staleness anyone perceives.
 
 ### Handling unfollows and deletes
 
@@ -227,16 +229,16 @@ If asked to move beyond chronological: retrieve a candidate set (the merged feed
 
 | Failure | Behaviour |
 |---|---|
-| Fanout workers lag | Feeds go stale by minutes. Degraded, not broken. Alert on consumer lag in *time*. |
+| Fanout workers lag | Feeds go stale by minutes. Degraded, not broken. Alert on consumer lag measured in *time* ("the oldest unprocessed post is 3 minutes old"), not in message count — users feel delay, not queue length. |
 | Redis feed shard dies | Those users' feeds rebuild on demand (pull path) — slower but functional. **Design the pull path to always work**, so it doubles as the fallback. |
 | Cassandra shard down | Posts by users on that shard unavailable; feed renders without them (partial results beat errors). |
 | Celebrity posts | Never fanned out by design; served from a near-100%-hit-rate cache. |
 
 **Follow-ups:**
-- *"What if a normal user suddenly goes viral?"* — the threshold must be dynamic, evaluated at post time against current follower count, and an account can cross it between posts. Also worth handling: an account near the threshold that flips back and forth.
+- *"What if a normal user suddenly goes viral?"* — the threshold must be dynamic, evaluated at post time against current follower count, and an account can cross it between posts. Also worth handling: an account near the threshold that flips back and forth. Its posts would switch between being pushed and being pulled, so make sure the read-time merge finds both kinds and doesn't show a post twice or miss one.
 - *"How would you add stories/ephemeral content?"* — different shape: small, expiring, viewed once. Pull works better; TTL handles cleanup.
 - *"Feed for a user following 5,000 accounts?"* — the merge cost at read time grows; cap the pull portion and rely more heavily on push for these users.
-- *"Multi-region?"* — feed caches are regional and rebuildable, so don't replicate them. Replicate posts and follows; regenerate feeds locally. Recognizing that derived data shouldn't cross regions is a good instinct.
+- *"Multi-region?"* — feed caches are regional and rebuildable, so don't replicate them. Replicate posts and follows; regenerate feeds locally. Feeds are *derived data* — they can always be rebuilt from posts and follows — and recognizing that derived data shouldn't be shipped across regions is a good instinct.
 
 ## Check yourself
 

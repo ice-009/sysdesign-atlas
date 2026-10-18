@@ -71,6 +71,8 @@ This is the phase that makes the product viable, and it's worth understanding pr
      batching efficiency.
 ```
 
+Reading the formula: `W·x` is the base model's normal calculation, and it's identical for every request, so the whole batch shares it. `B_i · A_i` is request *i*'s adapter — two small matrices — and adding `(B_i · A_i)·x` nudges the result toward that customer's fine-tuned behaviour. The *kernel* (the GPU routine doing this maths) looks up the right adapter for each row of the batch, so one pass serves many customers at once.
+
 :::derive The economics this unlocks
 ```
    500 customers, each with a fine-tuned 70B model.
@@ -94,7 +96,7 @@ The engineering that makes it work:
 
 **Adapter cache with LRU.** Not every adapter is hot. Keep the active ones in GPU memory, the recent ones in host memory, the rest in object storage. An adapter is 50 MB — a host-to-device copy is under a millisecond, so a cache miss is cheap. Unlike KV cache, this tier is genuinely easy.
 
-**Rank grouping.** Batched multi-adapter kernels are simplest when all adapters in a batch share a rank. Either fix the rank platform-wide (simplest, and rank 16 is fine for most tasks) or pad to a common rank within a batch.
+**Rank grouping.** An adapter's *rank* is the inner size of its two small matrices — higher rank means more trainable weights and a slightly bigger adapter. Batched multi-adapter kernels are simplest when all adapters in a batch share a rank. Either fix the rank platform-wide (simplest, and rank 16 is fine for most tasks) or pad to a common rank within a batch.
 
 **Route by adapter affinity.** Requests for the same adapter should prefer the replica that already has it resident — the same [cache-affinity routing](../06-ai-infrastructure/kv-cache-management.html) logic as prefix caching, with a much cheaper miss.
 
@@ -127,7 +129,9 @@ Most fine-tuning failures are data failures, and they are detectable before you 
      not "invalid dataset"
 ```
 
-Then split, train, and evaluate automatically:
+A **chat template** is the exact text format a model was trained to see a conversation in — the special markers for where a system message, a user turn and an assistant turn begin and end. Training data rendered in a different format teaches the model the wrong pattern, and the fine-tune quietly underperforms.
+
+Then split, train, and evaluate automatically. The split is *stratified*: each kind of example appears in the same proportion in the training and held-out sets, so the evaluation reflects the whole dataset.
 
 ```diagram
    dataset → 90% train / 10% held-out (stratified)

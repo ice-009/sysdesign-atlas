@@ -77,7 +77,7 @@ That one decision pays off four times:
 :::goat Fixed-size chunks have a weakness — name it
 Insert one byte at the start of a file split into fixed 4 MB pieces and *every* chunk boundary shifts, so every hash changes and the whole file uploads again.
 
-The fix is **content-defined chunking**: slide a small window over the bytes, compute a cheap rolling hash, and cut a chunk wherever that hash matches a pattern (say, its last 22 bits are zero, giving ~4 MB chunks on average). Boundaries now depend on the *content*, so an insertion only changes the chunk it lands in.
+The fix is **content-defined chunking**: slide a small window (say 48 bytes) over the file one byte at a time, compute a cheap rolling hash of the bytes inside it — "rolling" because each step updates the previous hash instead of recomputing it from scratch — and cut a chunk wherever that hash matches a pattern (say, its last 22 bits are zero, giving ~4 MB chunks on average). Boundaries now depend on the *content*, so an insertion only changes the chunk it lands in.
 
 *"Chunk boundaries come from a rolling hash of the content, not fixed offsets, so inserting data near the start of a file doesn't change every chunk after it."* — one sentence, and it shows you've thought past the obvious design.
 :::
@@ -181,7 +181,7 @@ More on choosing shard keys in [Sharding](../02-building-blocks/sharding.html).
 
 **Garbage collection.** When versions expire or files are deleted, some chunks are no longer used by anything. Deleting them is the dangerous part: a chunk that looks unused may be in the middle of being committed. Safe approach: periodically mark every chunk referenced by any live version, then delete unmarked chunks that are also **older than a grace period** (say, a few days) — long enough for any in-flight upload to have committed.
 
-**Durability.** Object storage keeps several copies or uses erasure coding across machines and data centres; the chunk hash lets a background job check every stored chunk and repair bad copies.
+**Durability.** Object storage keeps several copies or uses erasure coding (splitting data into pieces plus extra parity pieces, so the original can be rebuilt even if several pieces are lost — cheaper than full copies) across machines and data centres; the chunk hash lets a background job check every stored chunk and repair bad copies.
 
 **Encryption versus dedup.** Encrypting each user's chunks with their own key means identical files no longer look identical, so cross-user deduplication stops working. Know the trade-off: most services encrypt at rest with keys the service controls (dedup still works); "only you can read it" products give up cross-user dedup.
 

@@ -54,7 +54,7 @@ The insight that simplifies everything — say it early:
 :::goat A snake and a ladder are the same object
 Both say "if you land on square A, go to square B." A ladder has B > A; a snake has B < A. So the board needs **one map, `jumps: from → to`**, not two lists and two loops. Moving a player is one lookup.
 
-*"I'm modelling snakes and ladders as a single `Jump` from one square to another — direction is the only difference, and it falls out of the numbers."* Small, but it shows you look for the simplest model, not the most literal one.
+*"I'm modelling snakes and ladders as a single `Jump` from one square to another — direction is the only difference, and you can read it straight from the numbers: if B is bigger than A, it's a ladder."* Small, but it shows you look for the simplest model, not the most literal one.
 :::
 
 ## 3 · The turn loop (10–18)
@@ -133,7 +133,8 @@ interface Dice { int roll(); }
 
 class RandomDice implements Dice {
     private final Random random;
-    // Pass in a seeded Random to replay a real game exactly.
+    // Pass in a seeded Random to replay a real game exactly: a Random
+    // created with the same seed number produces the same rolls every time.
     RandomDice(Random random) { this.random = random; }
     public int roll() { return random.nextInt(6) + 1; }
 }
@@ -181,7 +182,7 @@ The third check is the subtle one. If a ladder ends where a snake starts, do you
 
 ## 6 · The algorithm question (30–37)
 
-The follow-up: *"what's the fewest rolls needed to finish this board?"* — LC 909. Each square is a node; from each square there are up to six edges (rolls 1–6), each ending where the jump at that square sends you. The fewest rolls is the **shortest path** in an unweighted graph, which is breadth-first search.
+The follow-up: *"what's the fewest rolls needed to finish this board?"* — LC 909. Each square is a node; from each square there are up to six edges (rolls 1–6), each ending where the jump at that square sends you. The fewest rolls is the **shortest path** in an unweighted graph (every edge costs the same — one roll), which is breadth-first search. BFS first visits every square reachable in one roll, then every square reachable in two, and so on — so the first time it reaches square 100, it has used the fewest rolls possible.
 
 ```java
 int fewestRolls(Board b) {

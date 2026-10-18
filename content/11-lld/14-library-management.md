@@ -209,7 +209,7 @@ class Catalog {
 }
 ```
 
-The word map is a tiny **inverted index** — the same structure a search engine uses, at library scale. Say that at a large scale you'd hand search to a proper search engine and keep this class as the interface in front of it.
+The word map is a tiny **inverted index**: instead of storing each book's words, it stores each word's books ("refactoring" → {Clean Code, Refactoring}). To search "clean refactoring", you look up both words and keep the books in both sets. It's the same structure a search engine uses, at library scale. Say that at a large scale you'd hand search to a proper search engine and keep this class as the interface in front of it.
 
 ## 8 · Two librarians, one copy (39–42)
 
@@ -249,7 +249,7 @@ Q: Where do the lending rules live?
 A: Whether a copy can be lent is BookCopy's business; limits and loan days are LoanPolicy's per member type; lateness costs are FinePolicy's. The service only coordinates.
 
 Q: Name the three rules that make reservations work.
-A: One FIFO queue per title; renewal is refused if anyone is waiting; a held copy waits about three days, then a daily job passes it to the next person or back to the shelf.
+A: One first-come-first-served queue per title; renewal is refused if anyone is waiting; a held copy waits about three days, then a daily job passes it to the next person or back to the shelf.
 
 Q: Why does a hold store the member, not just the queue position?
 A: So issue() can check "this copy is on hold for someone else" and refuse anyone but that member.

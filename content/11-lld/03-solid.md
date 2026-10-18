@@ -14,7 +14,7 @@ unlocks: Explaining your class design in the words interviewers listen for, and 
 3. A class creates its own database connection with new MySqlRepo() inside. How would you unit-test it?
 :::
 
-SOLID is five rules of thumb for arranging classes. It isn't a checklist to recite — it's **a way of justifying decisions you were going to make anyway**, which is exactly why it scores. It turns "this feels cleaner" into an argument.
+SOLID is five rules of thumb for arranging classes. It isn't a checklist to recite. It's **a way of justifying decisions you were going to make anyway** — and that's exactly why interviewers reward it. "This feels cleaner" is an opinion; "this way, changing the email template can't break booking" is an argument they can agree with.
 
 Learn each one as three things: the problem, the fix, and the sentence you say.
 
@@ -35,9 +35,12 @@ Learn each one as three things: the problem, the fix, and the sentence you say.
 
 ## S — Single responsibility: one job per class
 
-**The problem:** a class that does several unrelated things. Every one of those things is a reason for someone to edit it, and edits break neighbours.
+**The problem:** one class does several unrelated things — say, it decides whether a booking is allowed, saves it to the database *and* sends the confirmation email. Each of those jobs is a separate reason someone will open the file and edit it. Every edit risks breaking the other jobs living in the same class: a developer tweaking the email wording can accidentally break the booking rules sitting a few lines away.
 
-**How to spot it:** the class name contains "and", or its methods fall into two obvious groups — some about the actual rules, some about saving to a database or sending email.
+**How to spot it:** two warning signs.
+
+- **You need the word "and" to describe it.** "It checks availability *and* saves bookings *and* sends emails." Each "and" is another job, and so another reason for the class to change.
+- **Its methods fall into separate groups that don't use each other's data.** Some methods are about the actual business rules; others are about plumbing like SQL or SMTP. When groups like that share a class, they're two classes that happen to live in one file.
 
 ```java
 // Three jobs: booking rules, storage, and messaging.
@@ -71,9 +74,9 @@ The opposite mistake is a design with `TicketIdGenerator`, `TicketIdValidator` a
 
 ## O — Open/closed: add rather than edit
 
-**The problem:** every new case means editing a working method, and editing working code is how you break it.
+**The problem:** every time a new case arrives — a new vehicle type, a new payment method — you have to go back and edit a method that already works and is already tested. Editing working code is how working code gets broken. "Open/closed" means the design is *open* to new behaviour but *closed* to edits of what's already there.
 
-**How to spot it:** a `switch` or a chain of `if`s on a type, where you know each new type means coming back here.
+**How to spot it:** a `switch` or a chain of `if`s that branches on what *type* of thing it was given (`case BIKE`, `case CAR`...). That's the sign because the list of types is the part that keeps growing: each new type forces you back into this method to add another case — and often into several other methods with the same switch.
 
 ```java
 // Every new vehicle type edits this method.
@@ -83,7 +86,8 @@ Money fee(Vehicle v, Duration d) {
         case CAR:   return rate(20, d);
         case TRUCK: return rate(40, d);
     }
-    throw new IllegalStateException();   // and this line is a bug in waiting
+    // Add a VAN type, forget this switch, and this line crashes at runtime.
+    throw new IllegalStateException();
 }
 
 // Fixed: a new price rule is a new class, registered in one place.
@@ -110,15 +114,27 @@ The real claim is: have one such place, at the edge, instead of one per feature 
 
 ## L — Liskov substitution: a child must stand in for its parent
 
-**The problem:** code written against the parent breaks when handed a child.
+**The idea in one line:** if `Square` extends `Rectangle`, then anywhere your code uses a `Rectangle`, you should be able to hand it a `Square` instead and nothing should break.
 
-**How to spot it:** an overridden method that throws "not supported", or callers writing `if (x instanceof Y)` before deciding what to call.
+**Why it matters:** when you write a method that takes an `Account`, you write it trusting what an `Account` promises — "I can deposit, I can withdraw". Inheritance lets someone pass in *any* subclass of `Account` later. If that subclass quietly breaks one of those promises, your method fails — even though you never changed it, and even though the compiler said everything was fine.
+
+**How to spot it:** two warning signs.
+
+- **A child refuses a job the parent promised.** A subclass overrides a method just to throw an error like "not supported". The parent said "I can do this"; the child says "actually, I can't".
+- **Callers check the exact type before using it.** Code like `if (account instanceof ReadOnlyAccount) { ... } else { account.withdraw(...) }`. If the caller has to ask "which kind are you?" before trusting the object, the child isn't really a safe stand-in for the parent.
 
 ```java
 // The classic. A square is a rectangle in maths, not in behaviour.
 class Rectangle { void setWidth(int w); void setHeight(int h); }
 class Square extends Rectangle {
-    void setWidth(int w)  { this.w = w; this.h = w; }   // surprises every caller
+    void setWidth(int w)  { this.w = w; this.h = w; }   // also changes the height!
+}
+
+// A caller that only knows about Rectangle:
+void stretch(Rectangle r) {
+    r.setHeight(5);
+    r.setWidth(10);
+    // Expects area 50. A Square gives 100, because setWidth changed the height too.
 }
 
 // A more realistic one:
@@ -133,9 +149,9 @@ class ReadOnlyAccount extends Account {
 
 ## I — Interface segregation: keep interfaces small
 
-**The problem:** one big interface forces classes to implement methods that make no sense for them.
+**The problem:** one big interface lists every operation any implementation might support, so every class that implements it must provide *all* of them — including ones that make no sense for it. A basic printer forced to implement `fax` has no honest way to do so.
 
-**How to spot it:** implementations with half their methods stubbed out or throwing.
+**How to spot it:** classes that implement an interface but leave half its methods empty, or make them throw "not supported". Those empty or throwing methods are the class admitting "I was forced to promise this, but I can't do it" — which means the interface is asking for more than this class is.
 
 ```java
 // Too big: a simple printer must implement two things it cannot do.
@@ -149,16 +165,17 @@ class BasicPrinter implements Printer { }
 class MultiFunction implements Printer, Scanner { }
 ```
 
-In an LLD round this is usually a single judgement rather than a whole design. The useful rule: **size an interface to what the caller needs, not to everything the implementation can do.** Something that only needs `send` shouldn't be handed an interface with `connect`, `send`, `flush`, `close` and `stats`.
+In an LLD round this is usually a single judgement call rather than a whole design. The useful rule: **size an interface to what the caller needs, not to everything the implementation can do.** If a class only ever calls `send`, give it an interface with just `send` — not one with `connect`, `send`, `flush`, `close` and `stats`. That way it can't accidentally depend on the rest, and a test only has to fake one method.
 
 ## D — Dependency inversion: take your collaborators in
 
-**The problem:** a class that creates its own helpers with `new` is welded to them. You can't test it without a real database, and you can't swap anything.
+**The problem:** a class that creates its own helpers with `new` — `new MySqlOrderRepo()` inside its own fields — is permanently tied to those exact classes. To test it you need a real MySQL database and a real mail server, because there's no way to give it anything else. And to switch databases, you have to edit the class itself.
 
-**The fix:** accept them as constructor arguments, typed as interfaces. This is called *dependency injection*, and it's less grand than it sounds.
+**The fix:** don't let the class build its helpers ("collaborators"). Have whoever creates it pass them in as constructor arguments, typed as interfaces rather than concrete classes. This is called *dependency injection*, and it's less grand than it sounds — it just means "receive what you need instead of making it".
 
 ```java
-// Welded to MySQL and to a real mail server.
+// Tied to MySQL and a real mail server: it builds them itself,
+// so nothing else can be swapped in.
 class OrderService {
     private final MySqlOrderRepo repo = new MySqlOrderRepo();
     private final SmtpMailer mailer = new SmtpMailer();
@@ -185,7 +202,7 @@ Two payoffs, and they're the reason anyone cares:
 
 ## Using these when the clock is running
 
-You won't have time for all five. Spend the words where they pay:
+You won't have time to mention all five. Name a principle at the moments where it explains a choice you just made:
 
 | When this happens | Name this one |
 |---|---|
@@ -222,7 +239,7 @@ Q: Which switch is allowed under open/closed?
 A: Exactly one, at the edge — a factory, registry or config table that turns input into the right object — instead of switches scattered through the middle.
 
 Q: What is a Liskov substitution violation, and the fix?
-A: A child that can't stand in for its parent: overrides that throw "not supported", or callers checking instanceof. Model capabilities as separate interfaces instead of a family tree.
+A: A subclass that breaks when used where the parent was expected: it overrides a method just to throw "not supported", or callers must check instanceof before trusting it. Fix: model capabilities as separate interfaces instead of making one class extend the other.
 
 Q: What does interface segregation say in one rule?
 A: Size an interface to what the caller needs, not to everything the implementation can do, so nobody implements methods they can't support.
@@ -238,6 +255,6 @@ A: State the consequence, not the acronym: "changing how we charge cards can't b
 
 - SOLID justifies decisions you'd make anyway — use it to turn "cleaner" into an argument.
 - S and O win most points: one reason to change per class, and new behaviour as a new class.
-- L and I are usually one-liners: don't subclass what can't stand in; keep interfaces caller-sized.
+- L and I are usually one-liners: don't subclass if the child can't do everything the parent promises; keep each interface as small as its caller needs.
 - D makes the design testable: inject interfaces through the constructor.
 - Say the consequence, not the label.

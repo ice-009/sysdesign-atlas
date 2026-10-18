@@ -27,7 +27,7 @@ A single database gives you ACID across many rows for free. Split those rows acr
    The flight is now reserved for a trip that doesn't exist.
 ```
 
-You need all-or-nothing across systems that don't share a transaction manager. There are two real answers, and one better one.
+You need all-or-nothing across systems that don't share a transaction manager. There are two real answers — two-phase commit and sagas — and one better one: redesign so you don't need a cross-system transaction at all.
 
 ## Two-phase commit (2PC)
 
@@ -52,23 +52,23 @@ The promise is the key: after voting yes, a participant **must** be able to comm
 
 **It blocks.** If the coordinator crashes after participants vote yes but before sending the decision, participants are stuck — they cannot commit (maybe someone voted no) and cannot abort (maybe everyone voted yes). They hold locks and wait, potentially forever. This is the defining flaw.
 
-**Locks are held for the full round trip**, across the network, across every participant. Throughput collapses under contention, and one slow participant stalls everyone.
+**Locks are held for the full round trip**, across the network, across every participant. Any other transaction that wants the same rows has to wait until the whole two-phase exchange finishes. When many transactions touch the same popular rows, they queue behind each other and throughput collapses — and one slow participant stalls everyone.
 
-**Availability multiplies down.** All participants must be up for the duration. Three services at 99.9% give the transaction 99.7%.
+**Availability multiplies down.** All participants must be up for the duration. Three services at 99.9% give the transaction 99.7% (0.999 × 0.999 × 0.999).
 
 **3PC** adds a third phase to stop that blocking, at the cost of another round trip — and it's still unsafe when the network splits, so it's rarely used. The fix that actually works, used by systems like Spanner and CockroachDB: make the coordinator itself a small replicated cluster agreeing by consensus, so it cannot simply vanish mid-decision. A crashed machine no longer strands anyone, because its peers know what was decided. That's the fix that makes 2PC viable, and it's worth naming.
 
 There is also an optimistic alternative to locking participants for the whole round trip: run the transaction against a snapshot without locks and check for conflicts only at commit, aborting the loser. Amazon Aurora DSQL takes this approach across Regions — see [multi-region](multi-region.html#global-consensus-spanner-style) for how its commit path works.
 
 :::interview When 2PC is acceptable
-"2PC is reasonable inside a single trust and latency domain — cross-shard transactions in one database cluster, where the coordinator is itself replicated by consensus so it can't block indefinitely. It's a poor fit across independently-operated services over the internet, where the coordinator is a single point of failure and locks are held across unbounded latency."
+"2PC is reasonable inside a single trust and latency domain — one team operating every participant, all of them a few milliseconds apart. For example, cross-shard transactions in one database cluster, where the coordinator is itself replicated by consensus so it can't block indefinitely. It's a poor fit across independently-operated services over the internet, where the coordinator is a single point of failure and locks are held across unbounded latency."
 :::
 
 ## Sagas
 
 A **saga** gives up on one big all-or-nothing transaction and instead runs a sequence of small local ones — each committed for real, immediately — where every step has a matching **compensating action** that undoes its effect if a later step fails.
 
-"Semantically undoes" matters: you can't roll back a committed transaction, so compensation is a *new* action with the opposite meaning. You don't un-charge a card; you issue a refund, and both appear in the history.
+A compensation undoes the step's *meaning*, not its data. You can't roll back a committed transaction, so compensation is a *new* action with the opposite meaning. You don't un-charge a card; you issue a refund, and both appear in the history.
 
 ```diagram
    T1 reserve flight   →  C1 cancel flight
@@ -100,9 +100,9 @@ The process is visible in one place, debuggable, and easy to monitor — you can
 
 **Choreography** — each service listens for events and reacts, emitting its own.
 
-Maximally decoupled, and the overall business process exists nowhere. Understanding it requires reading every service. Cycles emerge that nobody designed.
+For example, the flight service publishes `FlightReserved`, the hotel service hears it and reserves a room, then publishes `HotelReserved`, which the payment service hears, and so on. No service needs to know about the others — that's the appeal. The cost is that the overall business process isn't written down anywhere. To understand it you have to read every service's event handlers. And loops nobody designed can appear: A's event triggers B, whose event triggers C, whose event triggers A again.
 
-**Recommend orchestration for anything with more than ~3 steps or real money involved.** The observability alone justifies it. Choreography is fine for simple, side-effect-y fanout.
+**Recommend orchestration for anything with more than ~3 steps or real money involved.** Being able to see every booking's progress in one place alone justifies it. Choreography is fine for simple cases where one event triggers a few independent reactions — say, "user signed up" causing a welcome email and an analytics update.
 
 ### Designing compensations
 
@@ -112,7 +112,7 @@ This is the real engineering, and the part usually left thin.
 - **Compensations must be idempotent.** They'll be retried. See [Idempotency](idempotency.html).
 - **Compensations can fail too.** Retry with backoff, and after N attempts escalate to a human via an alert and a dead-letter store. A saga stuck half-complete with no human path is an outage waiting to be discovered by a customer.
 - **Some steps can't be compensated.** Order the saga so irreversible steps come **last**, after everything reversible has succeeded. Charge the card after inventory is confirmed, not before.
-- **Pivot transactions.** The step after which the saga can no longer be aborted, only completed forward. Identifying it explicitly clarifies the whole design.
+- **Pivot transactions.** The step after which the saga can no longer be aborted, only completed forward. In an online shop, that's often "charge the card": before it, any failure means undo; after it, any failure means keep retrying until the goods ship. Identifying it explicitly clarifies the whole design.
 
 **Forward recovery** is the alternative to backward compensation: instead of undoing, keep retrying until the step succeeds. Right when the operation *must* eventually complete (the payment has been taken; the goods must ship).
 
@@ -120,11 +120,11 @@ This is the real engineering, and the part usually left thin.
 
 The strongest answer is usually to not need a distributed transaction at all. Volunteer these before designing a saga:
 
-**1. Fix the boundaries.** A transaction spanning services often means the service boundary is drawn in the wrong place. If order and inventory must always change together, maybe they belong to one service with one database. Aggregate boundaries should follow transactional boundaries — this is the single most valuable observation in this whole topic.
+**1. Fix the boundaries.** A transaction spanning services often means the service boundary is drawn in the wrong place. If order and inventory must always change together, maybe they belong to one service with one database. In other words: data that must change together should live together. Draw service and database boundaries around what has to be updated atomically — this is the single most valuable observation in this whole topic.
 
 **2. Choose a partition key that keeps the transaction local.** Sharding by `customer_id` keeps everything about one customer's order on one shard, so it's an ordinary local transaction. Most "distributed transaction" problems are [sharding key](../02-building-blocks/sharding.html) problems in disguise.
 
-**3. Use the outbox pattern.** For "update the database and publish an event," you don't need 2PC — write both in one local transaction and let a relay publish. See [CDC & Outbox](../04-data/cdc-outbox.html).
+**3. Use the outbox pattern.** For "update the database and publish an event," you don't need 2PC. In one local transaction, update your table *and* insert the event into an "outbox" table in the same database. A separate background process (the relay) then reads the outbox and publishes each event to the queue, retrying until it succeeds. See [CDC & Outbox](../04-data/cdc-outbox.html).
 
 **4. Reserve-then-confirm.** Model the intermediate state explicitly in the domain instead of hiding it:
 

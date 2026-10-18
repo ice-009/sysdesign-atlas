@@ -72,7 +72,7 @@ The specific changes:
 
 **Sentence-level TTS.** Don't wait for the full response. As soon as the model emits a sentence boundary, synthesise and start playing it. The rest streams in behind playback. Removes ~700 ms and is the single biggest win.
 
-**Only TTFT matters.** Total generation time becomes irrelevant once playback has started and never starves. This makes the LLM optimisation target [time to first token](../05-ai-foundations/inference-arithmetic.html), which has different implications from optimising throughput — small batches, a latency lane, and short prompts.
+**Only TTFT matters.** Once the first sentence is playing, the model only has to produce the next sentence before the current one finishes playing. As long as playback never runs out of audio, total generation time doesn't matter. This makes the LLM optimisation target [time to first token](../05-ai-foundations/inference-arithmetic.html), which has different implications from optimising throughput: small batches, a *latency lane* (a separate pool of GPUs reserved for time-sensitive traffic), and short prompts.
 
 :::goat The reframe: you are not reducing latency, you are hiding it
 Nothing in Phase 2 made any component faster. STT, the model, and TTS all take exactly as long as before.
@@ -134,6 +134,8 @@ Speculative start is worth the waste. A cancelled prefill costs a few cents of G
                   ACTUALLY PLAYED
    6. LISTEN      resume capture
 ```
+
+Step 1 is why voice runs over **WebRTC**, the browser and phone standard for real-time audio, rather than a plain WebSocket. The caller's microphone picks up the assistant's own voice from the speaker; without *echo cancellation*, the assistant hears itself and "interrupts" itself. WebRTC also includes a jitter buffer (smoothing packets that arrive unevenly) and loss concealment (papering over dropped packets) — all needed for live audio, none trivial to build yourself.
 
 :::goat Step 5 is where voice products go subtly wrong
 The model generated four sentences. Playback reached the middle of sentence two. **The caller heard two sentences.**

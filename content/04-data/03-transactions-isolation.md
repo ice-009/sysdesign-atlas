@@ -15,12 +15,12 @@ prereqs: [consistency-models, storage-engines]
 
 ## ACID, precisely
 
-- **Atomicity** — all operations commit or none do. Note this is about *abortability*, not concurrency.
+- **Atomicity** — all operations commit or none do. Note this is about *abortability*, not concurrency: if a transfer debits one account and then fails before crediting the other, the database undoes the debit. It says nothing about what other transactions running at the same time can see.
 - **Consistency** — the database moves from one valid state to another, respecting constraints. This is largely the *application's* responsibility; the database only enforces what you declared. (Genuinely the odd one out — it's in the acronym partly because ACID is a nicer word than AID.)
 - **Isolation** — concurrent transactions don't interfere. In theory they behave as if serial; in practice, only at the strongest level.
 - **Durability** — committed data survives a crash. In practice this means fsync'd to a WAL, and often replicated.
 
-The word to be careful with is **Consistency** — the C in ACID is unrelated to the C in [CAP](../01-fundamentals/cap-pacelc.html). ACID's C is about invariants; CAP's C is linearizability. Blurring them leads to genuinely wrong conclusions.
+The word to be careful with is **Consistency** — the C in ACID is unrelated to the C in [CAP](../01-fundamentals/cap-pacelc.html). ACID's C is about invariants — rules your data must always obey, like "a balance never goes negative". CAP's C is linearizability — every read sees the most recent write, as if there were only one copy of the data. Blurring them leads to genuinely wrong conclusions.
 
 ## ACID vs BASE
 
@@ -98,6 +98,8 @@ Write skew is nasty precisely because the transactions don't touch the same row 
 Most engineers assume their database gives them serial behaviour. It doesn't. Under Read Committed, lost updates and write skew are both possible, and the resulting bugs are timing-dependent, rare in testing, and appear in production under load.
 
 Stated precisely: "The default isolation level won't prevent write skew, so for the seat-booking invariant I'd either use `SELECT ... FOR UPDATE` to take explicit locks, add a uniqueness constraint that turns the clash into a write–write conflict the database *can* detect, or run that specific transaction at Serializable." Naming three graded fixes is much stronger than naming one.
+
+What each fix does: `SELECT ... FOR UPDATE` locks the rows you read, so a second transaction reading them has to wait until you finish. A unique constraint on, say, `(show_id, seat_no)` means two bookings for the same seat both try to insert the *same* key, so the second insert simply fails. Serializable makes the database itself detect the clash and abort one transaction.
 :::
 
 ## MVCC
@@ -122,15 +124,15 @@ Each transaction gets a **snapshot** — the set of transactions committed at it
 
 **The costs, all of which show up in production:**
 
-- **Old versions accumulate.** They must be cleaned up — `VACUUM` in Postgres, purge threads in InnoDB. A long-running transaction holds back cleanup for the *entire database*, because its snapshot might still need old versions. This is the classic cause of Postgres table bloat, and mentioning it reads as real operational experience.
+- **Old versions accumulate.** They must be cleaned up — `VACUUM` in Postgres, purge threads in InnoDB. A long-running transaction holds back cleanup for the *entire database*: cleanup can only remove a version once no open snapshot could still need it, and a transaction that started two hours ago might need any version from two hours ago. This is the classic cause of Postgres **table bloat** — the table's files keep growing, filled with dead versions nobody reads — and mentioning it reads as real operational experience.
 - **Storage overhead** from multiple versions.
-- **Index bloat**, since indexes point at versions too.
+- **Index bloat**, since index entries point at specific row versions too — every new version can add index entries, and those also pile up until cleanup.
 
 ## Serializable, three ways
 
-**Actual serial execution.** Run transactions one at a time on a single thread. Sounds absurd; works well when transactions are short, data fits in memory, and you use stored procedures rather than round-tripping to the application (Redis and VoltDB take this approach). Throughput is limited to one core, so it scales only by partitioning.
+**Actual serial execution.** Run transactions one at a time on a single thread. Sounds absurd; works well when transactions are short, data fits in memory, and you use stored procedures (the whole transaction's logic runs inside the database) rather than round-tripping to the application. With only one thread, a transaction that paused to wait for the application over the network would freeze everyone else for that whole time (Redis and VoltDB take this approach). Throughput is limited to one core, so it scales only by partitioning.
 
-**Two-phase locking (2PL).** Acquire locks (shared for reads, exclusive for writes), hold them all until commit. Correct and pessimistic. Costs: greatly reduced concurrency, deadlocks requiring detection and abort, and unpredictable latency. Range queries need predicate or next-key locks to prevent phantoms.
+**Two-phase locking (2PL).** Acquire locks (shared for reads, exclusive for writes), hold them all until commit. Correct and pessimistic. Costs: greatly reduced concurrency, deadlocks requiring detection and abort, and unpredictable latency. Locking existing rows isn't enough to stop phantoms, because a phantom is a row that doesn't exist yet. So range queries also need predicate or next-key locks — locks on the *condition* or the gap in the index (for example "any row with `date = '2026-03-01'`"), which block other transactions from inserting new matching rows.
 
 **Serializable Snapshot Isolation (SSI).** The modern approach (Postgres's `SERIALIZABLE`, and the basis of CockroachDB's). It's **optimistic** — rather than locking things up front in case of a clash, it lets transactions run freely and checks afterwards whether any pair of them interfered in a way that no one-at-a-time ordering could explain. If so, one is aborted and the client retries.
 
@@ -172,6 +174,8 @@ Ask what invariant must hold, then pick the cheapest mechanism that holds it:
 | Prevent duplicate creation | **Unique constraint** — simplest, most reliable |
 | Invariant across multiple rows (write skew) | Serializable, or materialize the conflict into one row/lock |
 | Across services / shards | Not isolation at all — [saga or 2PC](../03-distributed/distributed-transactions.html) |
+
+"Materialize the conflict" means creating one row that every conflicting transaction must lock or update. For the doctors, add a `shifts` row per shift and make each "go off call" transaction lock it first with `SELECT ... FOR UPDATE`. Now the two transactions touch the same row, so the second waits for the first and then sees only one doctor left.
 
 That third row deserves emphasis: **a unique constraint is the most underrated concurrency control in existence.** For "two users must not book the same seat" or "usernames must be unique," a constraint converts a subtle race into a plain insert failure the database handles for you. Proposing it before proposing locks or Serializable is exactly the right instinct — and it's the answer the [ticket booking](../05-case-studies/ticket-booking.html) design turns on.
 

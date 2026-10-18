@@ -38,7 +38,7 @@ Every one of those is a routine question, and every one is unanswerable by inspe
 ```viz
 {
   "type": "stack",
-  "caption": "Fast and cheap at the top, slow and truthful at the bottom. You need all four.",
+  "caption": "Fast and cheap at the top, slow and truthful at the bottom. You need all five.",
   "layers": [
     { "label": "Unit — assertions", "sub": "deterministic checks · seconds · every commit", "accent": "#4ade80" },
     { "label": "Golden set — offline", "sub": "fixed cases with expected outputs · minutes · every PR", "accent": "#38bdf8" },
@@ -63,7 +63,7 @@ A **golden set** is a fixed collection of inputs paired with known-good outputs 
 4. **Synthetic generation** for coverage, clearly labelled as such and always human-reviewed before entering the set.
 
 :::goat A hundred well-chosen cases beat a thousand random ones
-The value of a golden set is in **discrimination** — its ability to distinguish a better system from a worse one. Cases everything passes contribute nothing. Cases everything fails contribute nothing until you're close.
+The value of a golden set is in **discrimination** — its ability to distinguish a better system from a worse one. Cases everything passes contribute nothing. Cases everything fails contribute nothing until some system gets close to solving them.
 
 So curate for difficulty and diversity:
 - Keep cases where systems *disagree*; those carry the signal.
@@ -108,7 +108,7 @@ The biases that will distort your results if unhandled:
 | **Style over substance** | Prefers confident, well-formatted, wrong answers | Rubric must require factual grounding explicitly |
 
 :::trap An uncalibrated judge is a random number generator with a confident interface
-Before you trust a judge, **measure its agreement with humans** on a sample of 100–200 cases. Report Cohen's kappa or simple agreement rate.
+Before you trust a judge, **measure its agreement with humans** on a sample of 100–200 cases. Report Cohen's kappa (agreement adjusted for how often the two would agree by pure chance) or simple agreement rate.
 
 - Agreement above ~80% (kappa > 0.6): usable for relative comparisons.
 - Agreement 60–80%: usable as a noisy signal; do not gate on it.
@@ -121,7 +121,7 @@ The failure this prevents is real and common: a team optimises against a judge f
 
 ## Statistical power
 
-The question "is 78% better than 74%?" has a statistical answer, and ignoring it means shipping noise.
+The question "is 78% better than 74%?" has a statistical answer, and ignoring it means shipping noise. The formula below uses four terms: **δ** is the smallest difference you want to detect; **σ²** is the variance of a single case's score (how much it swings between pass and fail); **80% power** means that when a real difference of size δ exists, you detect it 80% of the time; and **α = 0.05** means a 5% chance of declaring a difference that isn't really there.
 
 :::derive How many cases you need
 ```
@@ -148,7 +148,7 @@ The question "is 78% better than 74%?" has a statistical answer, and ignoring it
 
 Two practical consequences:
 
-- **Pair your comparisons.** Running both systems on the same cases and comparing per-case removes case difficulty as a variance source, and cuts the required sample size substantially.
+- **Pair your comparisons.** Run both systems on the same cases and compare them case by case. A hard case is hard for both systems, so per-case comparison cancels difficulty out instead of letting it add noise — and that cuts the required sample size substantially.
 - **State the minimum detectable effect** alongside every result. "System B scored 3 points higher on 120 cases" should be reported as "3 points, which is within noise for this sample size."
 
 ## Evaluation in CI
@@ -162,7 +162,9 @@ Offline evals belong in the pipeline, gating changes the way tests do.
      2. golden set, small (100 cases)     ~3 min  no category
                                                   regression > 5%
      3. judge comparison vs main          ~5 min  win rate ≥ 45%
-                                                  (not 50 — noise)
+                                                  (not 50 — an equally
+                                                  good change can score
+                                                  below 50 by chance)
      4. cost and latency check            ~1 min  within 20% of main
 
    NIGHTLY:
@@ -181,9 +183,9 @@ Two design points that determine whether this gets used or disabled:
 
 ## Online evaluation
 
-Offline evals measure a proxy. Only production measures the thing.
+Offline evals measure a proxy — a golden set and a judge are stand-ins for what users actually want. Only production, with real users doing real tasks, measures the thing itself.
 
-- **A/B test by user**, not by request, and run long enough for slow metrics.
+- **A/B test by user**, not by request, so each person sees one consistent version and outcomes like "did they come back next week" can be attributed to it. Run long enough for slow metrics like that one.
 - **Instrument implicit feedback** — did they copy the code, accept the suggestion, resolve the ticket, avoid escalating? Available on every interaction and usually more informative than thumbs.
 - **Sample production traffic into the judge** continuously, so quality is a live time series rather than a per-release snapshot.
 - **Route production failures back into the golden set** automatically. This closes the loop and is the mechanism by which the suite gets better at the things you actually get wrong.

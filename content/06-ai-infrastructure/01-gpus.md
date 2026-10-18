@@ -57,7 +57,7 @@ Two abbreviations run through the rest of this page. An **SM** (streaming multip
 
 **Shared memory is the one that distinguishes GPU programming.** It is a software-managed scratchpad — you explicitly stage data into it, and it's roughly 100× faster than HBM. Every high-performance GPU kernel is fundamentally an exercise in tiling work so that each tile fits in shared memory and gets reused many times before being written back.
 
-This is exactly what FlashAttention does: rather than materialising the full `n × n` attention score matrix in HBM, it processes attention in tiles that stay in SRAM, recomputing rather than storing. The arithmetic is *higher* and the runtime is much lower, because HBM traffic — not FLOPs — was the constraint.
+This is exactly what FlashAttention does. Standard attention computes a score for every pair of tokens — an `n × n` matrix — writes the whole thing out to HBM, then reads it back for the next step. FlashAttention never builds that full matrix. It works through attention in small tiles that fit in shared memory (the on-chip SRAM), and when it needs a value again later it recomputes it rather than storing it and fetching it from HBM. The arithmetic is *higher* and the runtime is much lower, because HBM traffic — not FLOPs — was what was actually slowing things down.
 
 ## Tensor cores
 
@@ -80,8 +80,9 @@ An ordinary GPU core multiplies and adds a few numbers at a time. A **tensor cor
        memory-bound anyway.
 
      · Dimensions must align to the tensor core tile (multiples
-       of 8 or 16). A hidden size of 4,096 is fast; 4,090 can
-       fall off the fast path entirely.
+       of 8 or 16). A hidden size of 4,096 is fast; 4,090 may
+       not fill the tiles evenly, so the work gets padded or
+       falls back to the slower ordinary cores.
 
      · Lower precision means more throughput: FP8 is typically
        2× FP16, which is ~2× FP32.
@@ -94,6 +95,8 @@ Real workloads achieve:
 - **Training: 35–55% of peak** (this is MFU — model FLOPs utilisation — and 50% is considered excellent)
 - **Prefill: 40–60% of peak**
 - **Decode at batch 1: under 1% of peak**, because it's bandwidth-bound
+
+Why is decode so low? To generate one token for one user, the GPU must read *every* weight of the model out of HBM — but it does only a couple of arithmetic operations per weight it reads. The tensor cores finish their maths almost instantly and then sit idle waiting for the next weights to arrive. The speed limit is how fast memory can deliver bytes, not how fast the chip can multiply.
 
 For inference, the three numbers that predict performance are **memory bandwidth** (sets time-per-token), **memory capacity** (sets concurrency), and **interconnect bandwidth** (sets how well you can shard). A GPU with double the FLOPS and identical bandwidth decodes at exactly the same speed.
 :::
@@ -157,7 +160,7 @@ A modern accelerator draws up to ~1,200 W. Eight in a node is ~10 kW before CPUs
        shortage wearing a different name
 ```
 
-The newest systems go further and treat the **rack** as the unit. NVIDIA's GB200 NVL72 (2025) puts 72 GPUs in one liquid-cooled rack drawing roughly 120 kW, all joined by NVLink into a single high-bandwidth domain. That changes parallelism as well as plumbing: tensor and expert parallelism, which used to stop at the 8-GPU node, can now span the whole rack.
+The newest systems go further and treat the **rack** as the unit. NVIDIA's GB200 NVL72 (2025) puts 72 GPUs in one liquid-cooled rack drawing roughly 120 kW, all joined by NVLink (NVIDIA's fast GPU-to-GPU link) into a single high-bandwidth domain. That changes parallelism as well as plumbing. Some ways of splitting a model across GPUs — tensor and expert parallelism, covered in [model parallelism](model-parallelism.html) — make GPUs exchange data constantly, so they only work over NVLink. They used to stop at the 8 GPUs inside one server; now they can span all 72 in the rack.
 
 This is why capacity planning for AI infrastructure involves megawatts and lead times measured in quarters, not an autoscaling group. It's also why [autoscaling GPU capacity is slow](gpu-cluster-scheduling.html) in a way that has no equivalent in stateless web serving.
 
@@ -177,7 +180,7 @@ For multi-tenant inference where you must guarantee latency, **MIG** is the only
 
 | Accelerator | Distinguishing idea |
 |---|---|
-| **TPU** | Systolic array rather than SMs; very high matmul density; 2D/3D torus interconnect that scales to thousands of chips without a switch fabric |
+| **TPU** | Systolic array rather than SMs — a big grid of multiply units that pass partial results directly to their neighbours, so data is reused without going back to memory; very high matmul density; 2D/3D torus interconnect that scales to thousands of chips without a switch fabric |
 | **Trainium / Inferentia** | AWS silicon; cost-optimised per unit of throughput; requires its own compiler stack |
 | **AMD Instinct** | Competitive hardware, particularly on memory capacity; the gap is software maturity, and ROCm has been closing it |
 | **Groq / Cerebras** | Bet on enormous on-chip SRAM instead of HBM — eliminating the bandwidth bottleneck entirely for models that fit |
@@ -195,7 +198,7 @@ This is improving — PyTorch's compiler backends, Triton, and OpenXLA all abstr
 ## Exercise
 
 :::exercise Choose hardware from requirements
-You must serve a 70B model at FP8 to 500 concurrent users, average 4,000-token conversations, target TPOT under 30 ms. Two options: GPU A has 80 GB at 3.4 TB/s and 1,000 TFLOP/s FP8; GPU B has 192 GB at 8 TB/s and 2,500 TFLOP/s FP8, at 2.4× the hourly price.
+You must serve a 70B model at FP8 to 500 concurrent users, average 4,000-token conversations, target TPOT (time per output token) under 30 ms. Two options: GPU A has 80 GB at 3.4 TB/s and 1,000 TFLOP/s FP8; GPU B has 192 GB at 8 TB/s and 2,500 TFLOP/s FP8, at 2.4× the hourly price.
 
 1. Weight memory and KV cache needed (assume 164 KB/token). How many of each GPU do you need to hold it all?
 2. TPOT for each configuration, assuming tensor parallelism across the GPUs you counted.

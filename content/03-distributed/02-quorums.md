@@ -53,18 +53,18 @@ The same N gives you very different systems:
 | N=3, W=1, R=1 | Fastest, no overlap guarantee. Pure eventual consistency. |
 | N=5, W=3, R=3 | Tolerates 2 failures. More durable, higher latency. |
 
-**Latency implication:** you wait for the *W-th fastest* response, not the slowest — so higher N with the same W can actually *reduce* tail latency, because you have more replicas to race. That's a nice, non-obvious point to raise.
+**Latency implication:** you wait for the *W-th fastest* response, not the slowest. So higher N with the same W can actually *reduce* tail latency (the slowest few percent of requests). Example: with N=3, W=2, one slow replica out of three hurts you often. With N=5, W=2, you only need the 2 fastest of 5, so one or two slow replicas rarely matter. That's a nice, non-obvious point to raise.
 
 ## What quorums do NOT give you
 
 The most important part, and the part that is usually rushed.
 
-**`R + W > N` does not give linearizability.** It guarantees a read *overlaps* a completed write. It does not guarantee a total order or real-time recency. Concretely:
+**`R + W > N` does not give linearizability.** It guarantees a read *overlaps* a completed write. It does not guarantee that every replica agrees on one order of writes, or that a read sees a write the instant it happens. Concretely:
 
-- **Concurrent writes still conflict.** Two clients write different values to overlapping quorums simultaneously. Both succeed. Now replicas hold different values and something must resolve them — last-write-wins (lossy) or [version vectors](clocks.html) surfacing siblings.
+- **Concurrent writes still conflict.** Two clients write different values to overlapping quorums simultaneously. Both succeed. Now replicas hold different values and something must resolve them. Either *last-write-wins* (keep the one with the later timestamp and silently drop the other — data is lost), or [version vectors](clocks.html), which detect that the writes were concurrent and keep both versions ("siblings") for the application to merge.
 - **Partial writes are not rolled back.** A write that reaches 1 of 3 replicas and then fails is reported as failed to the client — but that one replica *keeps* the value. A later read may return it. The failed write "succeeds" later.
-- **Reads can go backwards.** Two successive reads hitting different replica subsets can return v2 then v1, violating monotonic reads.
-- **No atomicity across keys.** Quorums are per-key.
+- **Reads can go backwards.** Two successive reads hitting different replica subsets can return v2 then v1, violating *monotonic reads* (the promise that once you've seen a value, you never see an older one).
+- **No atomicity across keys.** Quorums are per-key. Moving £10 from account A to account B is two separate quorum writes, and one can succeed while the other fails.
 
 :::goat The distinction worth naming
 "Quorum overlap gives me *recency* on a per-key basis — a read will see the latest completed write. It doesn't give me linearizability: concurrent writes still conflict and need resolution, and a failed write can leave a value behind that shows up later. If I need true linearizability I need [consensus](consensus.html), not quorums." It is common to treat `R + W > N` as equivalent to strong consistency. It isn't, and saying so precisely is a real depth signal.
@@ -91,9 +91,9 @@ This substantially raises write availability — but note it *breaks the overlap
 
 ## Anti-entropy
 
-With no leader ordering things, replicas drift. Three mechanisms pull them back together:
+*Anti-entropy* means any process that finds and fixes differences between replicas. It's needed because with no leader deciding what every replica should hold, replicas drift apart — a replica that was down misses writes, a partial write lands on only some copies. Three mechanisms pull them back together:
 
-**1. Read repair.** During a read, the coordinator sees replicas returning different versions, returns the newest to the client, and writes it back to the stale replicas. Free repair for hot data — but cold data is never read, so it never gets repaired.
+**1. Read repair.** During a read, the *coordinator* (whichever node is handling this request) sees replicas returning different versions. It returns the newest to the client and writes it back to the stale replicas. This repairs frequently read (hot) data for free — but data nobody reads (cold data) never gets repaired this way.
 
 **2. Hinted handoff.** As above — covers temporary unavailability.
 
@@ -113,7 +113,7 @@ Two replicas compare root hashes. If equal, they're in sync — one comparison f
 
 ## Quorum reconfiguration
 
-An under-discussed subtlety worth knowing: changing N (adding or removing replicas) can break the overlap guarantee mid-transition, because old and new quorums may not intersect.
+An under-discussed subtlety worth knowing: changing N (adding or removing replicas) can break the overlap guarantee mid-transition, because old and new quorums may not intersect. Example: you go from N=3 {A, B, C} to N=5 {A, B, C, D, E}. A write under the old config lands on {A, B}. A read under the new config asks the majority {C, D, E} — no overlap, so the read misses the write.
 
 Systems handle this with **joint consensus** (Raft's approach — briefly require majorities in *both* old and new configurations) or by changing membership one node at a time, so consecutive configurations always overlap. If you're ever asked "how do you add a replica safely?", this is the answer.
 

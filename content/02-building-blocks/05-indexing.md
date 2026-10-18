@@ -45,7 +45,7 @@ Nearly every relational index is a B+ tree. The properties that matter:
 
 ## Clustered vs secondary
 
-**Clustered index** — the table *is* the index; rows are physically stored in the index's order. There can be only one. In InnoDB this is the primary key; in Postgres, the heap is separate and there's no true clustered index.
+**Clustered index** — the table *is* the index; rows are physically stored in the index's order. There can be only one, because rows can only be physically sorted one way. In InnoDB (MySQL's default storage engine) this is the primary key. Postgres works differently: rows go into a separate unordered area called the **heap**, and every index — including the primary key — just points into it, so there's no true clustered index.
 
 **Secondary index** — a separate structure that maps the indexed column to a pointer telling you where the actual row lives. Following that pointer is a second lookup, sometimes called a *bookmark lookup*.
 
@@ -59,7 +59,7 @@ The performance consequence in InnoDB-style engines:
       ("bookmark lookup" / double lookup)
 ```
 
-Two tree traversals, not one. This makes **covering indexes** (below) valuable, and it explains why a random UUID primary key hurts in InnoDB: rows are physically stored in PK order, so random keys cause page splits and fragmentation on every insert. Sequential-ish keys (auto-increment, [Snowflake IDs](unique-id-generation.html), UUIDv7) keep inserts appending to the end. That detail is a great one to raise when a design uses UUIDs.
+Two tree traversals, not one. This makes **covering indexes** (below) valuable, and it explains why a random UUID primary key hurts in InnoDB: rows are physically stored in PK order, so each random key has to be squeezed into the middle of the table. When the target page (the fixed-size block on disk) is already full, the database splits it into two half-empty pages — a **page split**. Over time the table ends up full of half-empty pages scattered across the disk (fragmentation), wasting space and slowing scans. Sequential-ish keys (auto-increment, [Snowflake IDs](unique-id-generation.html), UUIDv7) keep inserts appending to the end. That detail is a great one to raise when a design uses UUIDs.
 
 ## Dense vs sparse
 
@@ -112,12 +112,12 @@ An index on `(a, b, c)` sorts by `a`, then `b` within equal `a`, then `c`. This 
 
 You can only use a **prefix** of the index. Think of a phone book sorted by (last name, first name): finding everyone named "Priya" requires reading the whole book.
 
-**Ordering rule of thumb:**
+**Ordering rule of thumb** (a *predicate* is one condition in the `WHERE` clause):
 1. Equality predicates first.
 2. Then the range predicate.
 3. Then columns needed only for sorting or output.
 
-A range predicate stops the index from being used for anything after it, so `WHERE a = 1 AND b > 5 AND c = 3` uses `(a, b)` of an `(a, b, c)` index and filters `c` by scanning.
+A range predicate stops the index from being used for anything after it, so `WHERE a = 1 AND b > 5 AND c = 3` uses `(a, b)` of an `(a, b, c)` index and filters `c` by scanning. The reason: within `a = 1`, entries are sorted by `b`, and `c` is only sorted *within each single value of `b`*. Across the whole range `b > 5` — say b = 6, 7, 8 — the `c` values restart from the lowest for each `b`, so there's no single sorted run of `c = 3` to jump to.
 
 :::goat A high-value observation
 "One composite index on `(user_id, created_at)` serves both `WHERE user_id = ?` and `WHERE user_id = ? ORDER BY created_at DESC LIMIT 20` — the second is the feed query, and because the index is already sorted, there's no sort step at all. That's why I'd put the timeline read on this index rather than adding two single-column indexes." Explaining *why* one index beats two is where the actual understanding lives.
@@ -137,7 +137,7 @@ If an index contains **every column the query needs**, the database answers enti
    INDEX (user_id, created_at) INCLUDE (body)  → still covering
 ```
 
-Postgres's `INCLUDE` (and SQL Server's equivalent) stores extra columns in the leaves without making them part of the sort key — you get coverage without bloating the tree's search path.
+Postgres's `INCLUDE` (and SQL Server's equivalent) stores extra columns in the leaves without making them part of the sort key. You get coverage, but the upper levels of the tree — the ones every lookup walks through — stay small, because they only hold the sort-key columns.
 
 ## When indexes don't help
 
@@ -145,9 +145,9 @@ Volunteering these is a good signal because it shows you understand the planner,
 
 - **Low selectivity** — meaning the condition doesn't narrow things down much. An index on a true/false column where half the rows match is worse than a scan: the database would do one scattered read per matching row, and scattered reads are far slower than reading straight through. Planners know this and will correctly ignore your index.
 - **Functions on the column.** `WHERE LOWER(email) = 'x'` can't use an index on `email`. Fix with an *expression index* on `LOWER(email)`.
-- **Leading wildcards.** `LIKE '%foo'` can't use a B-tree (nothing to seek to). Needs a trigram index or a [search engine](search.html).
-- **Type mismatches** that force implicit casts.
-- **`OR` across different columns** — often can't use one index; sometimes resolved by a bitmap-or of two indexes, sometimes better rewritten as a `UNION`.
+- **Leading wildcards.** `LIKE '%foo'` can't use a B-tree (nothing to seek to). Needs a trigram index (which indexes every three-letter chunk of the text, so it can match pieces from the middle of a string) or a [search engine](search.html).
+- **Type mismatches** that force implicit casts. If `phone` is a text column and you write `WHERE phone = 5551234` (a number), the database may convert every row's `phone` to a number to compare — which is a function on the column, so the index is skipped.
+- **`OR` across different columns** — often can't use one index; sometimes the database resolves it by searching two indexes separately and merging the matches (a *bitmap OR*), sometimes it's better rewritten as a `UNION` of two queries.
 - **Small tables.** A scan of 500 rows already in memory beats index overhead.
 
 ## The write cost, quantified
@@ -167,7 +167,7 @@ This is the most common indexing mistake in real systems. Indexes have to *earn*
 ## Other index types worth naming
 
 - **Hash** — O(1) equality, no ranges, no ordering.
-- **Bitmap** — one bitmap per distinct value; excellent for low-cardinality columns combined with AND/OR in analytical workloads. Poor for high-write OLTP.
+- **Bitmap** — one bitmap (a row of bits, one per table row) per distinct value; excellent for low-cardinality columns (few distinct values, like `region` or `status`) combined with AND/OR in analytical workloads, since combining conditions is just ANDing bitmaps. Poor for high-write OLTP — the transactional workload of many small reads and writes — because each write must update the shared bitmaps.
 - **GIN / inverted** — maps each token/element to the rows containing it. Powers full-text search, JSONB containment, and array membership.
 - **GiST / R-tree / [geospatial](geospatial.html)** — multi-dimensional; the basis of "points within this bounding box."
 - **Partial index** — indexes only rows matching a predicate: `WHERE status = 'pending'`. If 99% of orders are complete and you only ever query pending ones, the index is 1% of the size and stays in RAM. Underused and very effective.
@@ -179,9 +179,9 @@ The practical skill behind all of this. `EXPLAIN ANALYZE` and look for:
 
 - **Seq Scan** on a large table with a selective predicate → missing or unusable index.
 - **Index Scan** vs **Index Only Scan** → the latter means covering; the former means bookmark lookups.
-- **Rows estimated vs actual** wildly different → stale statistics, so the planner is choosing badly. Often the real bug.
+- **Rows estimated vs actual** wildly different → stale statistics. The planner chooses a plan using stored summaries of the data (row counts, how values are distributed). If those summaries are out of date — say they were gathered when the table had 1,000 rows and it now has 10 million — the planner is choosing badly. Often the real bug, and fixed by refreshing them (`ANALYZE`).
 - **Sort** steps that an index ordering could have avoided.
-- **Nested Loop** with a large outer relation → usually a missing index on the join key.
+- **Nested Loop** with a large outer relation → usually a missing index on the join key. A nested loop takes each row from the first ("outer") table and looks up matches in the second. With a million outer rows and no index on the join column, that is a million scans of the second table.
 
 Check the plan before adding anything: a large discrepancy between estimated and actual rows usually means stale statistics, and no index fixes that.
 

@@ -148,17 +148,17 @@ Three distinct deduplication problems, and only the first is obvious.
      - "probably seen"        → check the exact store, or just skip
 ```
 
-The 1% false-positive rate means we occasionally skip a page we haven't crawled. **That's an acceptable loss** for a web crawler — there are always more pages — and stating that tradeoff explicitly is the point of using the filter. If it weren't acceptable, you'd do an exact lookup on positives.
+The 1% false-positive rate means we occasionally skip a page we haven't crawled. **That's an acceptable loss** for a web crawler — there are always more pages — and stating that tradeoff explicitly is the point of using the filter. If it weren't acceptable, you'd do an exact lookup on positives: whenever the filter says "probably seen", confirm against the full on-disk URL store. Since most new URLs get a fast "definitely not seen", that slower check runs only for a minority of links.
 
 **2. Content deduplication.** Different URLs, identical content — mirrors, print versions, session-ID variants. Hash the normalized content (a checksum of the extracted text, not the raw HTML, since ads and timestamps differ) and skip duplicates.
 
-**3. Near-duplicate detection.** Pages that differ only in a sidebar or timestamp. **SimHash** or MinHash produces fingerprints where similar documents have similar hashes, so you can detect near-duplicates without pairwise comparison. Worth naming — it's the standard tool and shows breadth.
+**3. Near-duplicate detection.** Pages that differ only in a sidebar or timestamp. **SimHash** or MinHash produces fingerprints where similar documents have similar hashes. Normal hashes change completely if one character changes; these change only a little when the page changes a little. So you can find near-duplicates by looking up pages with similar fingerprints, instead of comparing every page against every other page (impossible across a billion pages). Worth naming — it's the standard tool and shows breadth.
 
 ## 6. Deep dive — traps and hostile input
 
 The web is adversarial, and listing these unprompted reads as experience:
 
-- **Infinite URL spaces.** A calendar with "next month" links forever, or faceted-search URLs with combinatorial parameters. Defenses: cap crawl depth, cap URLs per domain, detect repeating path patterns (`/a/b/a/b/a/b`), and monitor the ratio of new URLs to useful content per domain.
+- **Infinite URL spaces.** A calendar with "next month" links forever, or faceted-search URLs with combinatorial parameters — a shop's filter page where every mix of `?colour=…&size=…&sort=…&page=…` is its own URL, giving millions of URLs for the same few products. Defenses: cap crawl depth, cap URLs per domain, detect repeating path patterns (`/a/b/a/b/a/b`), and monitor the ratio of new URLs to useful content per domain.
 - **Enormous files.** Set a max content-length and stream with a hard cap; a worker downloading a 10 GB file is a worker lost.
 - **Slow servers.** Aggressive connection and read timeouts. A slow site must not hold a worker for a minute.
 - **Redirect loops.** Cap redirect chains (~5) and detect cycles.
@@ -190,7 +190,7 @@ Conditional requests are the cheap win here: you learn "unchanged" for a fractio
 
 **Partition by domain hash.** Each crawler node owns a set of domains, which naturally enforces politeness (only one node ever fetches a given domain) and keeps `robots.txt` and delay state local.
 
-**Extracted URLs get routed** to the node owning that domain — a shuffle step, but the volume is manageable and it keeps all per-domain state on one node.
+**Extracted URLs get routed** to the node owning that domain. A page fetched on node 3 may link to domains owned by every other node, so each node constantly sends batches of links to the others — a shuffle step. The volume is manageable, and it keeps all per-domain state on one node.
 
 **DNS is a bottleneck people forget.** Every fetch needs a resolution, and DNS is often slow (tens to hundreds of ms) and rate-limited by resolvers. Run a local caching resolver and cache aggressively with your own TTL policy. This is a genuinely common real-world crawler bottleneck and a great detail to mention.
 
@@ -202,7 +202,7 @@ Conditional requests are the cheap win here: you learn "unchanged" for a fractio
 | A domain starts erroring | Exponential backoff per domain; after repeated failures, demote and retry much later. Don't hammer a site that's down. |
 | Frontier node lost | Its domains are reassigned; the queue state must be durable, so back queues live in a persistent store, not memory. |
 | Bloom filter lost | Rebuild from the durable URL store. Until then, some pages are recrawled — wasteful, not incorrect. |
-| Storage full | Backpressure into the frontier: stop fetching rather than dropping content. Bounded queues throughout. |
+| Storage full | Backpressure into the frontier: when storage can't accept more, the stages before it slow down in turn, so fetching pauses rather than content being fetched and then dropped. Every queue has a size limit, so the slowdown passes back step by step instead of a queue growing until it runs out of memory. |
 
 **Follow-ups:**
 - *"JavaScript-rendered pages?"* — needs a headless browser per fetch, which is roughly 10–100× the cost in CPU and memory. Answer: render selectively, based on whether the static HTML looks content-free. Acknowledging the cost difference is the key point.

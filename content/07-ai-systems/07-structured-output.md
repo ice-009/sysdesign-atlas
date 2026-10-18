@@ -45,7 +45,7 @@ The moment a model's output feeds a program rather than a human, you need a cont
 |---|---|---|
 | Ask nicely in the prompt | None; ~1–5% failure | Free |
 | Few-shot examples | Better; still probabilistic | Prompt tokens |
-| Retry on parse failure | Eventually succeeds, usually | Full extra generations; unbounded tail latency |
+| Retry on parse failure | Eventually succeeds, usually | Full extra generations; unbounded tail latency (a request that fails three times takes four full generations) |
 | **Constrained decoding** | **Absolute — invalid output is unrepresentable** | Small per-step masking cost |
 | Fine-tuning for format | High, not absolute | Training cost |
 
@@ -64,7 +64,7 @@ Recall from [decoding strategies](../05-ai-foundations/decoding-strategies.html)
    → the state machine, not the model, enforces the grammar
 ```
 
-Efficient implementations (XGrammar, Outlines, llama.cpp GBNF) precompute the allowed-token mask per automaton state, so the per-step cost is a bitmask lookup rather than a schema evaluation — near-zero overhead in practice.
+The schema is compiled into a **state machine** (an automaton): a small graph that tracks where you are in the output — "just opened the object", "inside the status string" — and, for each of those states, which tokens may come next. Efficient implementations (XGrammar, Outlines, llama.cpp GBNF) precompute the allowed-token mask per automaton state, so the per-step cost is a bitmask lookup rather than a schema evaluation — near-zero overhead in practice.
 
 :::trap Constraining the format does not constrain the content
 Guaranteed-valid JSON containing a fabricated order ID is still wrong. Constrained decoding eliminates parse errors, which is a large and specific win; it says nothing about correctness.
@@ -103,7 +103,7 @@ Rules that measurably improve accuracy:
 - **Enums over free strings.** A closed set is both easier for the model and enforceable in the schema.
 - **Descriptions on every field**, including the format and what to do when the information is absent.
 - **Flat over nested.** Deep nesting increases error rates; three levels is a reasonable ceiling.
-- **Order fields by dependency.** Models generate left to right, so a field that depends on reasoning should come *after* a field that holds the reasoning. Put `reasoning` before `answer` and the answer improves — the model has conditioned on its own analysis.
+- **Order fields by dependency.** Models generate left to right, so a field that depends on reasoning should come *after* a field that holds the reasoning. Put `reasoning` before `answer` and the answer improves — by the time the model writes the answer, its own analysis is already in the text it's continuing from.
 
 That last one is worth emphasising: **field order is a chain-of-thought lever.** `{"answer": ..., "reasoning": ...}` produces a guess followed by a rationalisation. `{"reasoning": ..., "answer": ...}` produces analysis followed by a conclusion. Same schema, materially different accuracy.
 
@@ -166,10 +166,10 @@ Deriving the key from the trajectory position and arguments means a replay produ
 
 Other properties a good tool contract has:
 
-- **Explicit reversibility.** Mark each tool read-only, reversible, or irreversible. The approval policy and the retry policy both key off this.
+- **Explicit reversibility.** Mark each tool read-only, reversible, or irreversible. The approval policy and the retry policy both depend on this label: a read-only tool can be retried freely and auto-approved, while an irreversible one needs an idempotency key and probably a human sign-off.
 - **Bounded results.** A tool returning unbounded data blows the context budget. Paginate, and say so in the response.
 - **Actionable errors.** Structured, with a hint about what to do instead.
-- **Timeouts everywhere**, with the remaining budget propagated from the caller.
+- **Timeouts everywhere**, with the remaining budget propagated from the caller — if the run has 8 seconds left, the tool is told "you have 8 seconds", not left to use its own 30-second default.
 
 ## Streaming structured output
 
@@ -177,7 +177,7 @@ Streaming a JSON object is awkward: it isn't parseable until the closing brace, 
 
 Options:
 
-- **Partial JSON parsing.** Incrementally parse the prefix, completing open structures speculatively. Lets you render fields as they arrive. Libraries exist; the edge cases are fiddly.
+- **Partial JSON parsing.** Incrementally parse the prefix, completing open structures speculatively — treat `{"title": "Quarterly rev` as if it were `{"title": "Quarterly rev"}` for now. Lets you render fields as they arrive. Libraries exist; the edge cases are fiddly.
 - **Field-by-field streaming.** Emit each completed field as a separate event. Cleaner, requires a custom protocol.
 - **Split the call.** Stream the prose for the user, then make a separate constrained call for the structured part. Two calls, much simpler, and often the best user experience.
 - **Order for perceived latency.** Put the fields the UI shows first *first*, so something appears quickly.

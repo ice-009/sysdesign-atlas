@@ -31,7 +31,7 @@ This is the case study where **correctness dominates everything**. Availability,
 - Survive provider outages without losing transactions.
 - Reasonable latency (a few seconds is acceptable — users expect payment to take a moment).
 
-**Cut:** fraud scoring internals, PCI compliance details (mention card data never touches your servers — use provider-hosted tokenization), chargeback workflows.
+**Cut:** fraud scoring internals, PCI compliance details (mention card data never touches your servers — use provider-hosted tokenization: the customer types their card into the provider's own form, and you only ever receive a token that stands for the card), chargeback workflows.
 
 **Clarifying questions:** Are we the payment processor, or integrating with one? (Assume integrating — being the processor is a different, much larger problem.) Do we hold funds (a wallet) or pass through? Multi-currency with FX?
 
@@ -155,7 +155,7 @@ The single most important mechanism here, because a duplicate is a double charge
 
 Payment spans systems you don't control: your ledger, the provider, the order service, inventory.
 
-**2PC is unavailable** (you can't enlist Stripe in a transaction). So: a [saga](../03-distributed/distributed-transactions.html) with careful ordering.
+**2PC is unavailable.** Two-phase commit is the classic way to make several databases commit together: a coordinator asks each one "can you commit?" and only then tells them all to go ahead. It needs every participant to take part in your protocol, and you can't enlist Stripe in your transaction. So: a [saga](../03-distributed/distributed-transactions.html) with careful ordering.
 
 ```diagram
    Order the steps so IRREVERSIBLE ones come LAST:
@@ -213,7 +213,7 @@ The framing to use: *"No matter how careful the design, distributed systems prod
 
 **Shard by account or customer** if needed, keeping a transaction's entries on one shard. At 500 TPS you almost certainly don't need to.
 
-**Replication must be synchronous** — RPO zero. Losing acknowledged payment records on failover is not acceptable, so accept the write-latency cost.
+**Replication must be synchronous** — RPO zero (RPO, the recovery point objective, is how much recently written data a failover may lose). A write isn't acknowledged until a replica also has it, so losing acknowledged payment records on failover can't happen. That makes every write a little slower; accept the cost.
 
 ## 9. Failure modes & follow-ups
 
@@ -229,7 +229,7 @@ The framing to use: *"No matter how careful the design, distributed systems prod
 **Follow-ups:**
 - *"Multi-currency?"* — store amount and currency together; record the FX rate *used* on the transaction (not a live lookup at read time, or historical reports change). Ledger accounts are per-currency; FX is an explicit transaction between them.
 - *"Refunds?"* — a new transaction with reversing entries, never a deletion or update of the original. Partial refunds are partial reversals. The original charge remains visible forever, which is what auditors require.
-- *"How do you test this?"* — provider sandbox environments, deterministic replay of the ledger, property-based tests asserting the sum-to-zero invariant, and chaos testing of the timeout paths specifically, since that's where the ambiguity lives.
+- *"How do you test this?"* — provider sandbox environments, deterministic replay of the ledger, property-based tests asserting the sum-to-zero invariant (the test framework generates thousands of random sequences of payments and refunds and checks the ledger still sums to zero after every one), and chaos testing of the timeout paths specifically, since that's where the ambiguity lives.
 - *"Wallets / holding balances?"* — the ledger already handles it: a customer wallet is just another account. Payouts move between accounts. This is where the double-entry model pays off, because you don't need a new mechanism.
 
 ## Check yourself

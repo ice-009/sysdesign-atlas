@@ -35,7 +35,7 @@ The most important distinction, and a very common interview question. The number
 | | L4 | L7 |
 |---|---|---|
 | Sees | IP, port | Full HTTP request |
-| Routing on | Connection tuple | Path, host, header, cookie |
+| Routing on | Connection tuple (source/destination IP and port) | Path, host, header, cookie |
 | TLS | Passthrough (or termination) | Terminates (required to read content) |
 | Throughput | Very high, low CPU | Lower, more CPU |
 | Latency added | ~µs | ~ms |
@@ -60,11 +60,11 @@ These are easy to list; the useful part is knowing when the choice matters. The 
 
 **Least connections** — send to the server with fewest active connections. Naturally adapts to varying request duration; a server stuck on slow requests stops receiving new ones. Good default for variable workloads.
 
-**Least response time** — least connections plus measured latency. Best at routing around a degraded ("gray failure") node, since a slow node is penalized automatically.
+**Least response time** — least connections plus measured latency. Best at routing around a **gray failure**: a node that is technically up and passes its health checks but answers slowly (say, a failing disk or a noisy neighbour). Because the balancer measures latency, that slow node gets fewer requests automatically, without anyone declaring it dead.
 
 **Random with two choices (P2C)** — pick two servers at random and send to whichever is less busy. Surprisingly, that tiny amount of choice performs nearly as well as always picking the least busy server, without anyone needing to track the whole fleet. That makes it ideal when the balancing happens inside each client rather than in one central place.
 
-**Hashing (IP hash / consistent hash)** — deterministic mapping from a key to a server. Needed when you have per-server state: a cache tier, a stateful WebSocket session, or sharded in-memory data. Use [consistent hashing](consistent-hashing.html) so adding a server doesn't remap everything.
+**Hashing (IP hash / consistent hash)** — deterministic mapping from a key to a server: the same key (a user ID, a client IP) always lands on the same server. Needed when servers hold **per-server state** — data that lives on one specific machine. Examples: a cache tier (user 42's profile is cached on node B, so requests for it should go to node B), a stateful WebSocket session, or sharded in-memory data. Use [consistent hashing](consistent-hashing.html) so adding a server doesn't remap everything.
 
 :::goat The answer that scores
 "For the stateless API tier I'd use least-connections — round robin is fine until request cost varies, and here it does. For the cache tier I need consistent hashing, because I want the same key to land on the same node so the cache is actually useful. Different tiers, different algorithms, for different reasons."
@@ -95,13 +95,13 @@ The obvious question, and the one the design has to answer.
 
 A single LB instance is a single point of failure. Layered answers, in increasing sophistication:
 
-1. **Active–passive pair with a floating IP.** Two instances, one virtual IP; on failure the standby claims the VIP (VRRP). Simple, wastes half your capacity, failover takes seconds.
+1. **Active–passive pair with a floating IP.** Two balancer instances share one **virtual IP (VIP)** — the address clients actually connect to. Normally the active one answers on it. The two instances check on each other (a protocol called VRRP does this), and if the active one dies, the standby takes over the VIP, so clients keep using the same address. Simple, but it wastes half your capacity (the standby sits idle) and failover takes seconds.
 
 2. **DNS round robin to multiple LBs.** Publish several A records. Free horizontal scale, but DNS caching means failover is slow (clients honor TTLs, sometimes badly) — DNS is a poor failure-detection mechanism.
 
 3. **Anycast.** Announce the *same* IP address from many locations at once, and let the internet's own routing send each user to the nearest one. Failure removal is a route withdrawal — fast, and it happens in the network rather than in DNS. This is how large CDNs and Google/Cloudflare-scale load balancing actually work.
 
-4. **ECMP + stateless L4 tier.** A router hashes flows across many identical L4 balancers, which forward to L7 balancers, which forward to servers. The L4 tier is stateless and horizontally scalable; losing one just rehashes its flows.
+4. **ECMP + stateless L4 tier.** ECMP (equal-cost multi-path) is a router feature: when several next hops are equally good, the router hashes each **flow** (one client connection, identified by its source and destination IPs and ports) to pick one. Here the router spreads flows across many identical L4 balancers, which forward to L7 balancers, which forward to servers. The L4 balancers keep no per-connection memory, so you can add as many as you like. If one dies, the router simply re-hashes its connections onto the survivors.
 
 The complete answer: the load balancer is redundant via an active-passive pair with a floating IP, and at higher scale you move to anycast so failover happens in the routing layer rather than in DNS.
 
@@ -110,7 +110,7 @@ The complete answer: the load balancer is redundant via an active-passive pair w
 Distributing across *regions*, not servers. Three mechanisms:
 
 - **GeoDNS** — resolve to the nearest region's IP based on resolver location. Cheap, universally supported, but coarse (it knows the resolver, not the user) and slow to fail over due to caching.
-- **Anycast** — one IP everywhere, BGP picks. Fast failover, no DNS TTL problem. Harder to control precisely; long-lived TCP connections can break if routes flap mid-connection.
+- **Anycast** — one IP everywhere, and BGP (the protocol internet routers use to agree on paths) picks the nearest site. Fast failover, no DNS TTL problem. Harder to control precisely. And if routes change mid-connection ("flap"), a long-lived TCP connection can suddenly land on a different site that knows nothing about it, and it breaks.
 - **Application-level redirect** — a lightweight global endpoint returns the right regional URL. Total control, extra round trip.
 
 You also need **health-aware routing** and **failover policy**: if `us-east` is down, does `us-west` have the capacity to absorb its traffic? If both regions run at 70%, the answer is no — the failover itself causes the second outage. Sizing for failover capacity (running each region at ≤50% if you want single-region failure tolerance) is the kind of detail that reads as operational experience.
@@ -119,7 +119,7 @@ You also need **health-aware routing** and **failover policy**: if `us-east` is 
 
 Because it's on every request path, the load balancer accumulates responsibilities:
 
-- **TLS termination** — one place to manage certs; backends speak plain HTTP inside the trust boundary (or mTLS if you're doing zero-trust).
+- **TLS termination** — one place to manage certificates. Behind it, backends speak plain HTTP inside your private network, which you trust. (If you don't trust even your internal network — a "zero-trust" setup — the balancer re-encrypts to the backends using mTLS, where both sides present certificates.)
 - **[Rate limiting](rate-limiting.html)** — cheapest place to shed abusive traffic, before it costs you anything.
 - **Request routing** — path/host based, plus canary and blue-green by weight or header.
 - **Compression, caching, request/response rewriting.**

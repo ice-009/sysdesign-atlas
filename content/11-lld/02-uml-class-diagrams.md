@@ -21,8 +21,8 @@ UML is a big standard with fourteen kinds of diagram. An interview uses one of t
 Because talking about six classes and how they connect is hard to follow, and a picture is not. The diagram does three jobs:
 
 - **It shows the nouns.** Which classes exist and what each one is for.
-- **It shows who knows whom.** Which object holds a reference to which — the thing that decides how data flows.
-- **It shows where things vary.** Interfaces with several implementations are where your extension points live.
+- **It shows who knows whom.** Which object holds a reference to which. That decides how data flows: a `Ticket` that holds its `Spot` can ask the spot things; a `Spot` with no reference to the ticket can't.
+- **It shows where things vary.** Interfaces with several implementations are your *extension points* — the places where a new feature means plugging in a new class rather than editing old ones.
 
 It is *not* documentation. Nobody wants every getter. A good interview diagram has six to ten boxes, a handful of lines, and is finished in five minutes.
 
@@ -55,7 +55,7 @@ Four small conventions carry most of the meaning:
 
 On a whiteboard, nobody can do italics. Write `«abstract»` or `(abstract)` above the name instead — it says the same thing and nobody will mind.
 
-**What to leave out:** getters, setters, constructors, `toString`, and any field that only exists to support another field. Show the fields that *define* the object and the methods that *do something*.
+**What to leave out:** getters, setters, constructors, `toString`, and any helper field that only exists to support another one (like a cached `spotCount` next to a `spots` list). Show the fields that *define* the object and the methods that *do something*.
 
 ## The five lines
 
@@ -148,7 +148,7 @@ The order matters more than the notation.
 2. **Find what varies.** Anything that comes in several kinds — payment methods, pricing rules, vehicle types — becomes an interface or an abstract class with children underneath.
 3. **Connect.** Draw who holds whom. Add multiplicity only where it's interesting (`0..1`, `1..*`).
 4. **Then the methods.** Two or three per class, the ones that do the work. Fields only where they define the object.
-5. **Stop.** If you're drawing a seventh relationship between the same two boxes, you're decorating.
+5. **Stop.** Once every box is connected and the main methods are there, more lines and labels are decoration — they cost time and don't change the design.
 
 **Say this as you draw:** *"These are my main nouns. `PricingPolicy` is an interface because pricing is the thing most likely to change — new rules plug in without touching `ParkingLot`. A floor can't exist without its lot, so I'm showing that as composition."* Narration is half the grade. The diagram is the thing you narrate over.
 
@@ -224,4 +224,4 @@ A: Use one line per class: ParkingLot ◆→ Floor[1..*] → PricingPolicy, ◁ 
 - The lines that change code: inheritance versus implementation, association versus dependency.
 - Don't spend time on diamonds; do write multiplicity where it reveals a case such as 0..1.
 - Leave out getters, setters and constructors — show defining fields and methods that do work.
-- Dashed lines into an interface show the extension point; point at it out loud.
+- Dashed lines into an interface show where new behaviour plugs in (the extension point); point at it out loud.

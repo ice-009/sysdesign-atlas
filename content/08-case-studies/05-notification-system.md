@@ -97,6 +97,8 @@ It's a queue-and-worker design where all the interesting problems come from **th
    7. Failure → retry with backoff; exhausted → DLQ + alert
 ```
 
+(A **DLQ**, dead-letter queue, is a side queue where messages go after all retries fail, so a human can inspect them instead of them being retried forever or silently lost.)
+
 **Preference resolution belongs at the front**, not in the worker. Doing it once at ingest avoids doing it per-channel in every worker, and it means a disabled notification never enters a queue at all.
 
 ## 5. Deep dive — idempotency and deduplication
@@ -105,13 +107,13 @@ Two distinct problems that candidates often merge:
 
 **1. Caller retries.** The order service times out calling you and retries. Without protection, the user gets two "order shipped" messages.
 
-*Fix:* an idempotency key from the caller, gated by a unique constraint. Same pattern as [Idempotency](../03-distributed/idempotency.html) — insert the key first, return the stored result on a duplicate.
+*Fix:* the caller sends an idempotency key (a unique ID for this one request, reused on every retry of it), and you store keys in a column with a unique constraint. Same pattern as [Idempotency](../03-distributed/idempotency.html) — insert the key first; if the insert fails because the key already exists, this is a retry, so return the stored result instead of sending again.
 
 **2. Queue redelivery.** The worker calls the provider, the provider succeeds, and the worker crashes before acking. The message is redelivered and sent again.
 
 *Fix:* this one is harder because the side effect is external. Layered defense:
 - Pass an idempotency key **to the provider** where supported — good SMS and email providers accept one precisely for this.
-- Record "sent" transactionally against the notification ID **before** acking, and check it on redelivery.
+- Write "sent" to the notification's database row **before** acking the queue message. If the message is redelivered later, the worker checks that row first and skips anything already marked sent.
 - Accept that a narrow window remains, and that a rare duplicate push is preferable to a lost one.
 
 ```diagram
@@ -122,6 +124,8 @@ Two distinct problems that candidates often merge:
      mark sent
      ack the message
 ```
+
+The **claim** step is a conditional update — "set status to `sending` *only if* it is currently `pending`". The database applies it atomically, so if two workers receive the same message, only one update succeeds; the other sees it failed and skips.
 
 :::goat The honest answer
 "I can't get exactly-once here, because the side effect is a third-party API call. What I can do is make duplicates *rare* — a conditional claim so two workers don't process the same notification, an idempotency key passed to the provider, and a status check before sending. Then I choose the failure direction deliberately: for a security alert I'd rather send twice than not at all, so I retry aggressively. For a marketing message the reverse, so I don't retry past one attempt."
@@ -135,9 +139,9 @@ You depend on services you don't control, which is the defining constraint.
 
 **They rate limit you.** Providers cap your send rate. Exceeding it gets you throttled or blocked. So your workers need **client-side rate limiting** matched to the provider's contract — a [token bucket](../02-building-blocks/rate-limiting.html) per provider, shared across workers via Redis.
 
-**They fail.** Circuit breakers per provider. When one trips, either queue (for non-urgent) or **fail over to a secondary provider** (for critical). Multi-provider support for SMS and email is standard practice, and mentioning it shows operational awareness.
+**They fail.** Circuit breakers per provider: after a run of errors, the breaker "trips" and you stop calling that provider for a while instead of wasting every attempt on it. When one trips, either queue (for non-urgent) or **fail over to a secondary provider** (for critical). Multi-provider support for SMS and email is standard practice, and mentioning it shows operational awareness.
 
-**They're slow.** A worker blocked for 30 s on a provider call is a worker doing nothing. Use async I/O and bound concurrency; don't let one slow provider consume the whole pool ([bulkheads](../01-fundamentals/failure-modes.html)).
+**They're slow.** A worker blocked for 30 s on a provider call is a worker doing nothing. Use async I/O and cap how many calls can be in flight to each provider at once. That way one slow provider can tie up only its own share of workers, never the whole pool — the [bulkhead](../01-fundamentals/failure-modes.html) pattern, named after a ship's watertight compartments.
 
 **They report asynchronously.** Delivery receipts arrive by webhook, minutes later. You need a callback endpoint that maps provider message IDs back to your notification IDs, so "sent" and "delivered" are separate states.
 
@@ -198,7 +202,7 @@ Preferences are read on **every** notification, so they must be cached aggressiv
 |---|---|
 | Provider down | Circuit breaker opens; critical fails over to secondary, others queue. Queue depth alarms. |
 | Worker pool saturated | Queues grow. Critical lane unaffected (separate pool). Bulk lane sheds/delays. |
-| Preferences service down | Serve from cache. If cold, **fail closed for marketing, open for critical** — don't spam users on a cache miss. |
+| Preferences service down | Serve from cache. If cold, **fail closed for marketing** (don't send — the user may have opted out) and **open for critical** (send anyway — a security alert matters more). Don't spam users on a cache miss. |
 | Dedupe store down | Accept the duplicate risk and keep sending. Losing notifications is worse. |
 | Template rendering fails | Send to DLQ, alert. Never send a half-rendered message to users. |
 
@@ -206,7 +210,7 @@ Preferences are read on **every** notification, so they must be cached aggressiv
 - *"How do you handle a user with 10 devices?"* — fan out per device; track delivery per device; prune stale tokens on provider error.
 - *"Exactly-once?"* — not achievable across a third-party boundary. Explain the layered mitigation above and pick a failure direction per category.
 - *"Scheduled notifications?"* — a time-bucketed store (e.g. sorted set per minute) scanned by a scheduler that publishes to the normal pipeline. See [Job Scheduler](job-scheduler.html).
-- *"How do you test this?"* — a sandbox provider mode plus a shadow lane; never send real messages from a test environment. Practical and rarely mentioned.
+- *"How do you test this?"* — a sandbox provider mode (the provider accepts the call but delivers nothing) plus a shadow lane (copy real traffic through the new code path but throw away the output); never send real messages from a test environment. Practical and rarely mentioned.
 
 ## Check yourself
 

@@ -56,13 +56,13 @@ It never says "no" about something that's actually there (no **false negatives**
 **Limitations to state:**
 - **No deletions.** Clearing bits would create false negatives, since bits are shared. *Counting Bloom filters* (4-bit counters instead of bits) support deletion at 4× the space.
 - **No enumeration.** You can't list the contents.
-- **Fixed capacity.** Error rate degrades as you exceed the design *n*. *Scalable Bloom filters* chain progressively larger filters.
+- **Fixed capacity.** You size the filter for an expected number of items, *n*. Add more than that and more and more bits get set to 1, so more queries for absent items happen to hit only 1s — the false-positive rate climbs past what you designed for. *Scalable Bloom filters* deal with this by starting a new, larger filter when the current one fills, and checking all of them.
 
 **Where they're used:**
 - **[Cache penetration](caching.html) defense** — reject queries for keys that don't exist before touching the database.
-- **[LSM-tree](../04-data/storage-engines.html) reads** — each SSTable has a Bloom filter, so a read skips files that definitely don't contain the key. This is the single most important use in practice; without it, LSM reads would check every level.
+- **[LSM-tree](../04-data/storage-engines.html) reads** — databases like Cassandra and RocksDB store data in many immutable sorted files on disk (**SSTables**), and a key could be in any of them. Each SSTable keeps a Bloom filter in memory, so a read skips every file whose filter says "definitely not here". This is the single most important use in practice; without it, a read for one key would have to open file after file on disk.
 - **Web crawlers** — "have we seen this URL?" across billions of URLs.
-- **CDNs** — "cache on second hit," to avoid storing one-hit-wonder objects.
+- **CDNs** — "cache on second hit". Many objects are requested exactly once and never again (*one-hit wonders*), and caching them wastes disk. The CDN records each request in a Bloom filter and only caches an object when the filter says it's been seen before.
 - **Deduplication pre-filters** — cheap reject, then exact check on maybe-hits.
 
 :::interview The correct usage pattern
@@ -75,9 +75,9 @@ A Bloom filter is a **cheap negative filter in front of an expensive exact check
 
 Exact counting requires storing every distinct item — 1 billion 64-bit hashes is 8 GB. HLL does it in 12 KB. That's a ~700,000× reduction.
 
-**The intuition:** hash each item and look at the leading zeros in the binary representation. Seeing a hash with 10 leading zeros is (probabilistically) evidence you've seen about 2¹⁰ distinct items, since roughly 1 in 1,024 random hashes starts that way. Tracking only the *maximum* run of leading zeros gives a rough estimate from almost no memory. HLL splits the hash space into thousands of independent buckets and combines their estimates harmonically to cut the variance.
+**The intuition:** hash each item and look at the leading zeros in the binary representation. Seeing a hash with 10 leading zeros is (probabilistically) evidence you've seen about 2¹⁰ distinct items, since roughly 1 in 1,024 random hashes starts that way. Tracking only the *maximum* run of leading zeros gives a rough estimate from almost no memory — but a very noisy one, since one lucky hash can throw it off. So HLL splits items into thousands of buckets (using a few bits of the hash to pick the bucket), keeps a separate maximum per bucket, and averages the buckets' estimates. Averaging many independent guesses cancels out most of the luck. (It uses a *harmonic* mean, which is less swayed by one unusually high bucket.)
 
-**The property that makes it genuinely powerful:** HLL sketches are **mergeable**. Union two sketches by taking the element-wise maximum, and you get the cardinality of the union — no re-scanning. This means:
+**The property that makes it genuinely powerful:** HLL sketches are **mergeable**. A sketch is just one "longest run of leading zeros seen" number per bucket. To combine two sketches, take the bigger of the two numbers in each bucket — that's exactly what one sketch would hold if it had seen both streams of items. The result estimates the distinct count across both, with no re-scanning. This means:
 
 - Each server keeps its own sketch; merge them for a global count.
 - Store one sketch per hour; merge 24 of them for a daily count, or 168 for a weekly count, with no reprocessing.
@@ -99,9 +99,9 @@ That composability is why it dominates analytics pipelines.
    ESTIMATE(x):  min over rows of counters[i][h_i(x)]
 ```
 
-Collisions only ever *inflate* a counter, so taking the **minimum** across rows discards rows where a collision occurred. The result is an upper bound with a tunable error.
+Other items that hash to the same counter (collisions) only ever *add* to it — they can never make it smaller than X's true count. So every row's counter is X's true count plus some noise from collisions. Taking the **minimum** across rows picks the row with the least noise. The result is never below the true count, and adding more rows or wider rows makes the error smaller.
 
-**The killer application: heavy hitters.** Combine with a small heap to track the top-K items — trending hashtags, hot cache keys, the IPs sending the most traffic, the products viewed most. Doing this exactly requires a counter per distinct item (millions); the sketch does it in kilobytes.
+**The killer application: heavy hitters** — the handful of items that appear far more often than the rest. Each time an item arrives, increment it in the sketch and read back its estimated count. Keep a small heap (a priority queue) of the K items with the highest estimates so far; if this item's estimate beats the smallest one in the heap, swap it in. That tracks the top-K items — trending hashtags, hot cache keys, the IPs sending the most traffic, the products viewed most. Doing this exactly requires a counter per distinct item (millions); the sketch does it in kilobytes.
 
 Very relevant to [sharding hot spots](sharding.html): you need to *detect* a hot key before you can mitigate it, and count-min is the standard detector.
 
@@ -110,8 +110,8 @@ Very relevant to [sharding hot spots](sharding.html): you need to *detect* a hot
 ## Others worth naming
 
 - **Cuckoo filter** — like a Bloom filter but **supports deletion**, and is often smaller at low false-positive rates. The modern alternative when you need to remove items.
-- **T-digest / DDSketch** — accurate **quantile** estimation (p99!) from a stream, and mergeable across servers. This is how monitoring systems compute a fleet-wide p99 without shipping every latency sample.
-- **MinHash** — estimates *similarity* between sets (Jaccard index). Used for near-duplicate detection and content matching.
+- **T-digest / DDSketch** — accurate **quantile** estimation from a stream. A quantile answers "what value are 99% of samples below?" — that's p99 latency. These sketches are mergeable across servers, which matters because you can't average per-server p99s to get a correct overall p99. This is how monitoring systems compute a fleet-wide p99 without shipping every latency sample.
+- **MinHash** — estimates *similarity* between sets, measured as the **Jaccard index**: items in both sets ÷ items in either set. Two web pages sharing 90 of their 100 distinct phrases score high. Used for near-duplicate detection and content matching.
 - **Top-K / SpaceSaving** — a dedicated heavy-hitter algorithm, often paired with count-min.
 
 ## Choosing
@@ -130,7 +130,7 @@ Very relevant to [sharding hot spots](sharding.html): you need to *detect* a hot
 
 Approximation is wrong when a human will reconcile the number against something else. Billing, financial reporting, inventory, legal/compliance counts, and anything a customer sees next to a dollar sign need exact answers — the cost of "your invoice is within 2%" is not a memory cost.
 
-A useful hybrid worth proposing: **approximate on the hot path, exact in batch.** Serve a real-time trending list from a count-min sketch, and recompute the authoritative daily numbers from the raw event log overnight. You get low-latency approximate answers *and* exact records, which is very often the right architecture.
+A useful hybrid worth proposing: **approximate on the hot path, exact in batch** — use the fast approximate structure where answers must come back in real time, and compute the exact number later, offline. Serve a real-time trending list from a count-min sketch, and recompute the authoritative daily numbers from the raw event log overnight. You get low-latency approximate answers *and* exact records, which is very often the right architecture.
 
 :::exercise Size a filter
 1. Derive the optimal number of hash functions for a Bloom filter with `m` bits and `n` elements. What is the resulting false-positive rate?

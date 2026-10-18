@@ -37,7 +37,7 @@ The pattern: **use the big model to create the training data, then serve the sma
 
 ## Full fine-tuning: what it costs
 
-Updating every parameter requires holding far more than the weights.
+Updating every parameter requires holding far more than the weights. Training needs a gradient for every parameter (which direction to nudge it). The standard optimizer, **Adam**, also keeps two running averages per parameter: *momentum* (the recent direction of updates) and *variance* (their recent size). And mixed-precision training keeps a full-precision FP32 "master" copy of the weights, so tiny updates aren't rounded away in BF16.
 
 :::derive Memory for full fine-tuning
 ```
@@ -107,7 +107,9 @@ The saving is enormous: two 4096×16 matrices hold 131,000 numbers where the ful
 
    → fits one 24 GB GPU, versus 2× 80 GB for full fine-tuning.
 
-   QLoRA goes further: quantize the frozen base to NF4.
+   QLoRA goes further: quantize the frozen base to NF4
+   (a 4-bit format whose levels are spaced to match how
+   weight values are typically distributed).
      base 7B × 0.5 bytes  =  3.5 GB
      total                ≈ 10 GB  → a consumer GPU
 ```
@@ -159,9 +161,16 @@ The alternative — **merging** the adapter into the base weights — gives zero
 }
 ```
 
-**PPO's infrastructure cost is the thing to know:** it requires *four* models in memory simultaneously — the policy being trained, a frozen reference for the KL penalty, the reward model, and a value model. Plus a generation loop inside the training loop, since you must sample responses to score them. It is roughly 4–8× the cost of supervised fine-tuning and considerably harder to keep stable.
+In reinforcement learning (RL) terms, the model being trained is called the **policy**. **PPO's infrastructure cost is the thing to know:** it requires *four* models in memory simultaneously:
 
-**DPO** (direct preference optimization) is the simplification that changed practice. The insight: the optimal policy under a reward model has a closed form, so you can reformulate preference learning as a *classification loss* directly on preference pairs — no reward model, no RL loop, no sampling during training.
+- the **policy** being trained;
+- a frozen **reference** copy of the starting model, used to penalise the policy for drifting too far from it (the "KL penalty");
+- the **reward model**, which scores responses;
+- a **value model**, which estimates how good a partial response is likely to end up, making training less noisy.
+
+ Plus a generation loop inside the training loop, since you must sample responses to score them. It is roughly 4–8× the cost of supervised fine-tuning and considerably harder to keep stable.
+
+**DPO** (direct preference optimization) is the simplification that changed practice. The insight: for any reward model, the best possible policy can be written down directly as a formula. Run that formula backwards and the policy's own probabilities define a reward. So you can train directly on preference pairs with a simple *classification loss*: make the preferred answer more likely and the rejected one less likely, measured against the reference model. No reward model, no RL loop, no sampling during training.
 
 ```diagram
    PPO                              DPO
@@ -174,10 +183,11 @@ The alternative — **merging** the adapter into the base weights — gives zero
 
    → DPO is what most teams should use.
      PPO retains an edge when you can generate fresh
-     on-policy data, which is why frontier labs still use it.
+     on-policy data (responses sampled from the model as it
+     trains), which is why frontier labs still use it.
 ```
 
-Variants worth recognising: **IPO** (fixes a DPO overfitting failure mode), **KTO** (works from thumbs-up/down rather than pairs — much easier data to collect), and **GRPO** (group-relative, used for reasoning training, dispenses with the value model).
+Variants worth recognising: **IPO** (fixes a DPO overfitting failure mode), **KTO** (works from thumbs-up/down rather than pairs — much easier data to collect), and **GRPO** (group-relative: samples several answers to the same prompt and scores each against the group's average, so it needs no value model; used for reasoning training).
 
 **Reasoning models changed the picture in 2025.** DeepSeek-R1 showed that reinforcement learning with **verifiable rewards** — grading maths answers against the known result, or code against its tests, instead of asking a learned reward model — can teach long step-by-step reasoning. The infrastructure looks like PPO's, with generation inside the training loop (and generation often dominating the cost), but there is no reward model to train or host. GRPO is the usual algorithm. The limit is the reward itself: it only works where an answer can be checked automatically. What these models do to serving infrastructure is the subject of [serving reasoning models](../06-ai-infrastructure/serving-reasoning-models.html).
 
@@ -187,7 +197,7 @@ Fine-tune on 5,000 customer-support examples and the model gets better at suppor
 Mitigations, roughly in order of practicality:
 - **Use LoRA with a small rank.** Constraining the update constrains the damage.
 - **Mix in general data**, typically 10–30% of the training mixture.
-- **Lower learning rate, fewer epochs.** Most fine-tunes need 1–3 epochs; more is usually harmful.
+- **Lower learning rate, fewer epochs** (an epoch is one full pass over the training data). Most fine-tunes need 1–3 epochs; more is usually harmful.
 - **Evaluate on general benchmarks too**, not only your task. This is the step teams skip, and it's how a fine-tuned model ships with a quiet regression in an unrelated capability.
 :::
 
@@ -196,7 +206,7 @@ Mitigations, roughly in order of practicality:
 The consistent finding across the literature: **a thousand carefully curated examples beat a hundred thousand mediocre ones.**
 
 - **Quality over quantity.** LIMA got strong instruction-following from 1,000 examples. Noisy data actively teaches the wrong behaviour.
-- **Diversity over volume.** Coverage of the input distribution matters more than count within any one mode.
+- **Diversity over volume.** Covering the full range of inputs you'll actually see matters more than piling up examples of one kind. A few hundred examples of each of 10 ticket types beat thousands of examples of the most common type.
 - **Consistency.** If two examples handle the same situation differently, you're teaching the model to be inconsistent.
 - **Format exactly as you'll serve.** Training and serving prompt templates must match precisely, down to whitespace and special tokens. Mismatch here is the single most common cause of "the fine-tune didn't work."
 - **Held-out evaluation from the start.** Not a benchmark — your task, your distribution, scored the way you actually care about.
@@ -233,7 +243,7 @@ Q: How does LoRA work?
 A: Freeze W and learn ΔW = B·A with rank r ≪ d (8–64): with r = 16 a 4096×4096 update needs 131K numbers instead of 16.8M. A 7B LoRA fine-tune fits ~22 GB; QLoRA with an NF4 base ~10 GB.
 
 Q: Why does LoRA matter for serving?
-A: Adapters are tens of megabytes and many can share one base model in memory, batched together with per-row adapters (S-LoRA, Punica). Merge into the base only when serving one tuned model at volume.
+A: Adapters are tens of megabytes and many can share one base model in memory, batched together with each request using its own adapter (S-LoRA, Punica). Merge into the base only when serving one tuned model at volume.
 
 Q: PPO versus DPO?
 A: PPO needs four models (policy, reference, reward, value) and generation inside training — 4–8× SFT cost and unstable. DPO turns preferences into a classification loss with two models and no RL loop.

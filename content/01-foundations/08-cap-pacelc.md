@@ -62,7 +62,7 @@ That framing takes fifteen seconds to state and is materially more accurate than
 
 ## CP in practice
 
-The minority side stops serving. Concretely: a system using majority quorums (Raft, Paxos, ZooKeeper, etcd, Spanner, HBase, and MongoDB in its default configuration) elects a leader on the majority side. The minority — say 2 of 5 nodes — can't reach quorum, so it rejects writes and (for linearizable reads) rejects reads too.
+The minority side stops serving. Concretely: a system using majority quorums — a write counts only once more than half the nodes have agreed to it — (Raft, Paxos, ZooKeeper, etcd, Spanner, HBase, and MongoDB in its default configuration) elects a leader on the majority side. The minority — say 2 of 5 nodes — can't reach quorum, so it rejects writes and (for linearizable reads) rejects reads too.
 
 **Consequence:** if your cluster splits 3/2, roughly 40% of your capacity goes dark rather than serve possibly-stale data.
 
@@ -74,15 +74,15 @@ Every node keeps serving from whatever it has. Writes are accepted on both sides
 
 Reconciliation strategies, weakest to strongest:
 
-- **Last-write-wins** by timestamp. Simple; silently loses data, and depends on clock sync you don't have. Fine for caches, dangerous for user data.
-- **Vector clocks / version vectors** — detect concurrent writes and surface siblings to the application. Correct, but pushes the merge decision onto you.
-- **[CRDTs](../03-distributed/crdts.html)** — data structures that mathematically converge regardless of order. The best option when your data fits one (counters, sets, text).
+- **Last-write-wins** by timestamp. Simple, but the losing write is silently thrown away. It also trusts each machine's clock, and clocks on different machines drift apart — so the "latest" timestamp may not belong to the write that actually happened last. Fine for caches, dangerous for user data.
+- **Vector clocks / version vectors** — detect when two writes happened without either one having seen the other, and hand both versions (*siblings*) to your code to merge. Correct, but pushes the merge decision onto you.
+- **[CRDTs](../03-distributed/crdts.html)** — data structures designed so that replicas always end up identical, whatever order the updates arrive in. Example: a like counter where each replica counts only its own likes, and the total is the sum of all of them. The best option when your data fits one (counters, sets, text).
 - **Application-level merge** — a shopping cart union, a "you have conflicting edits" prompt.
 
 **Right for:** social feeds, view/like counters, product catalogs, shopping carts, DNS, session stores, anything where availability beats momentary precision. Dynamo, Cassandra, Riak, and CouchDB sit here.
 
 :::trap "Cassandra is AP, therefore inconsistent"
-Cassandra is tunable per query. With `QUORUM` reads *and* `QUORUM` writes on RF=3, you get R + W > N, which gives strong-ish consistency for those operations — and you've traded away availability, since a partition can leave you unable to reach quorum. The label describes the default posture, not a fixed property. Saying "it's tunable per operation, and here's the R + W > N condition" is a materially stronger answer.
+Cassandra is tunable per query. Say each piece of data is stored on 3 nodes (replication factor, RF=3). A `QUORUM` write waits for 2 of those 3 to confirm; a `QUORUM` read asks 2 of the 3. Writing W nodes and reading R nodes out of N copies, you get R + W > N (2 + 2 > 3). That means the nodes you read from always overlap the nodes that took the latest write, so at least one of them has it. This gives strong-ish consistency for those operations — and you've traded away availability, since a partition can leave you unable to reach 2 of the 3. The label describes the default posture, not a fixed property. Saying "it's tunable per operation, and here's the R + W > N condition" is a materially stronger answer.
 :::
 
 ## PACELC — the more useful model
@@ -92,13 +92,13 @@ CAP only says anything about partitions, which are rare. PACELC (Abadi, 2010) ex
 > **If Partition** → choose **A**vailability or **C**onsistency.
 > **Else** → choose **L**atency or **C**onsistency.
 
-The `ELC` half is the one that shapes your architecture day to day. Even with a perfect network, keeping copies in agreement means the machines have to **talk to each other before answering** — and every one of those conversations is a round trip you pay for in latency. A strongly consistent write across three copies in three availability zones (separate buildings in the same region, so they don't fail together) costs at least one trip between buildings. Across regions, it costs tens to hundreds of milliseconds — irreducibly.
+The `ELC` half is the one that shapes your architecture day to day. Even with a perfect network, keeping copies in agreement means the machines have to **talk to each other before answering** — and every one of those conversations is a round trip you pay for in latency. A strongly consistent write across three copies in three availability zones (AZs — separate buildings in the same region, so they don't fail together) costs at least one trip between buildings. Across regions, it costs tens to hundreds of milliseconds — irreducibly.
 
 So the everyday tradeoff is: **do you pay latency on every single operation to guarantee freshness?**
 
 | System | Partition | Else | Reading |
 |---|---|---|---|
-| Spanner | PC | EC | Consistency always; pays latency (TrueTime commit-wait) |
+| Spanner | PC | EC | Consistency always; pays latency (TrueTime commit-wait: each commit waits out clock uncertainty) |
 | DynamoDB (default) | PA | EL | Fast and available; eventually consistent reads |
 | DynamoDB (strong reads) | PC | EC | Opt into consistency per request, pay for it |
 | Cassandra (default) | PA | EL | Tunable, but defaults to speed |
@@ -133,9 +133,9 @@ Notice how little of the system needs strong consistency — typically only the 
 Be ready for this pushback, because it's the follow-up a strong interviewer asks:
 
 - **It ignores latency.** A system that responds in 30 seconds is "available." Users disagree. In practice, a slow response and an error are the same thing.
-- **It's binary.** Real partitions are partial and asymmetric — one node reachable from some peers, high packet loss rather than a clean break, gray failures where a node is up but useless.
+- **It's binary.** Real partitions are partial and asymmetric — one node reachable from some peers but not others, high packet loss rather than a clean break, or *gray failures*, where a node still passes health checks but is too slow or broken to do real work.
 - **Its "C" is only linearizability.** There's a whole spectrum of useful weaker guarantees — causal consistency, read-your-writes, monotonic reads — that CAP flattens into "not C". See [Consistency Models](consistency-models.html); those middle options are where most good designs actually live.
-- **It says nothing about durability**, which is often the property people actually cared about.
+- **It says nothing about durability** — whether a write you were told succeeded survives a crash — which is often the property people actually cared about.
 
 :::exercise Classify by operation, not by system
 Take an e-commerce checkout flow and, for each of these, decide CP or AP and justify in one sentence: browse catalogue, add to cart, apply a discount code, reserve inventory, capture payment, send confirmation email, update the recommendation model.

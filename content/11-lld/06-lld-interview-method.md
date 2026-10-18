@@ -35,9 +35,9 @@ An LLD round has no built-in structure. Nobody tells you to do requirements firs
 
 ## 0–5 · Requirements
 
-Don't draw anything yet. Ask three to five questions, then read back the use cases as a list. Questions that pay for themselves in almost any LLD problem:
+Don't draw anything yet. Ask three to five questions, then read back the use cases as a list. These questions are worth asking in almost any LLD problem, because each answer changes something in your design:
 
-- **Scale of the design:** "Is this one machine, or do several servers share state?" This decides whether your threading answer is locks or a database.
+- **Scale of the design:** "Is this one machine, or do several servers share state?" This decides your threading answer. A lock in your code only stops threads inside one program; if several servers can book the same spot, the database has to be the thing that stops double-booking.
 - **Users:** "Is there one kind of user, or several with different permissions?"
 - **What changes:** "Should I assume the pricing / matching / notification rules will change?" They'll say yes — and now your interfaces are *requested* rather than decorative.
 - **Storage:** "Is in-memory fine, or do you want the storage layer designed too?"
@@ -76,7 +76,7 @@ Now connect them out loud, in "has-a" sentences, with numbers attached. Candidat
    Ticket      1 ──── 0..1 Payment     a ticket may not be paid yet
 ```
 
-Ask two things of every arrow. **Who owns the lifetime?** Deleting a floor should delete its spots; deleting a ticket must not delete the vehicle. **Which way will you actually navigate?** Links in both directions cost maintenance — keep the one you'll use.
+Ask two things of every arrow. **Who owns the lifetime?** Deleting a floor should delete its spots; deleting a ticket must not delete the vehicle. **Which way will you actually navigate?** A two-way link — `Floor` holds its spots *and* each `Spot` holds its floor — means every change must update both sides, or they disagree. Keep only the direction your code actually uses.
 
 This is also where you name your lookup structures, because they follow from the arrows: *"I'll keep free spots in a `Map<SpotSize, TreeSet<Spot>>` so finding one is O(log n) instead of scanning the building."*
 
@@ -102,7 +102,7 @@ class ParkingLotService {
 **3. Write the signatures of the two or three most important methods.** Not the bodies — the signatures. What goes in, what comes out, what can go wrong. Interviewers read a lot from these. `Ticket park(Vehicle, Gate)` says you thought about the caller. `void park(String, String, int, boolean)` says you didn't.
 
 :::tip Return types say things
-`Optional<Spot> findFreeSpot(VehicleSize)` says a full car park is a normal outcome, not an error. `Result<Booking, BookingError>` says failure is part of the contract. Choosing deliberately between "returns nothing", "returns a result object" and "throws" — and saying why — is a cheap, strong signal.
+`Optional<Spot> findFreeSpot(VehicleSize)` says a full car park is a normal outcome, not an error. `Result<Booking, BookingError>` says failure is part of the method's promise to its caller: the caller can't get at the booking without first dealing with the possibility that there isn't one. Choosing deliberately between "returns nothing", "returns a result object" and "throws" — and saying why — is a cheap, strong signal.
 :::
 
 ## 27–33 · Walk one operation through

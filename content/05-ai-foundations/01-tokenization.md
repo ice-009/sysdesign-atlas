@@ -68,7 +68,7 @@ Both obvious options fail, in opposite directions.
 
 **Byte-Pair Encoding (BPE)** is the dominant algorithm, and its idea is one sentence: repeatedly glue together whichever two neighbouring pieces occur together most often, and keep the result as a new piece.
 
-Run over a large body of text, that discovers common fragments on its own — "ing", "tion", " the" — without anyone writing rules. It happens once, before the model is trained, and produces a fixed list of merges that both encoding and decoding replay.
+Run over a large body of text, that discovers common fragments on its own — "ing", "tion", " the" — without anyone writing rules. It happens once, before the model is trained, and produces a fixed, ordered list of merges. **Encoding** (text → token IDs) replays that list on new text; **decoding** (token IDs → text) just looks each ID up.
 
 ```diagram
    1. Start with every byte as its own token (256 base tokens)
@@ -87,7 +87,7 @@ Run over a large body of text, that discovers common fragments on its own — "i
    greedily; decoding is a lookup. Both are deterministic.
 ```
 
-The consequence: **the vocabulary reflects the training corpus.** A tokenizer trained mostly on English web text spends most of its vocabulary on English fragments, and everything else pays for it.
+The consequence: **the vocabulary reflects the training corpus.** A tokenizer trained mostly on English web text spends most of its vocabulary on English fragments. Everything else — other languages, code, unusual formats — gets fewer dedicated pieces, so the same content gets chopped into more, smaller tokens.
 
 :::derive The tokens-per-word ratio, and why it varies
 ```
@@ -122,9 +122,9 @@ Tokenization explains a surprising number of otherwise-baffling model behaviours
 
 **Character-level tasks.** "How many r's in strawberry?" is hard because the model sees `str` + `aw` + `berry`, not letters. It has to have memorised the spelling rather than being able to look.
 
-**Trailing whitespace.** `"Hello"` and `"Hello "` are different tokens with different continuations. A prompt ending in a space can measurably degrade output, because the natural next token was the one that started with a space.
+**Trailing whitespace.** `"Hello"` and `"Hello "` are different tokens with different continuations. Most word tokens carry their leading space with them (` world`, not `world`). So a prompt ending in a space can measurably degrade output: the space is already used up, and the model must continue with a space-less token it rarely saw in that position during training.
 
-**Glitch tokens.** Tokens that appeared in the tokenizer's training corpus but were rare or absent in the model's training data end up with essentially untrained embeddings. Feeding one produces bizarre, sometimes deranged output. The famous examples from GPT-2/3 era vocabularies came from Reddit usernames and scraping artifacts.
+**Glitch tokens.** Each token ID maps to an **embedding** — a learned vector of numbers the model uses as that token's meaning. Tokens that appeared in the tokenizer's training corpus but were rare or absent in the model's training data end up with essentially untrained embeddings: the model never learned what they mean. Feeding one produces bizarre, sometimes deranged output. The famous examples from GPT-2/3 era vocabularies came from Reddit usernames and scraping artifacts.
 
 :::trap "I'll just estimate 4 characters per token"
 Fine for English prose, and wrong everywhere else in ways that matter:
@@ -144,8 +144,8 @@ Once text becomes tokens, every quantity in the system is denominated in them.
 | Quantity | Relationship to tokens |
 |---|---|
 | **Cost** | Billed per input and output token, usually at different rates |
-| **Latency** | Output time ≈ tokens × time-per-token; output length dominates |
-| **GPU memory** | KV cache grows linearly with every token of every live request |
+| **Latency** | Output is generated one token at a time, so output time ≈ tokens × time-per-token; output length dominates |
+| **GPU memory** | The KV cache (memory the model keeps for each token already processed, covered later) grows linearly with every token of every live request |
 | **Context limit** | A hard cap measured in tokens |
 | **Rate limits** | Meaningfully expressed as tokens/minute, not requests/minute |
 | **Attention cost** | Quadratic in sequence length — 2× the tokens is 4× the attention work |
@@ -170,11 +170,13 @@ Once text becomes tokens, every quantity in the system is denominated in them.
    Two observations that change the design:
 
    1. Input is 6× output. Anything that reduces input volume —
-      prefix caching, history summarisation — is the biggest
-      available lever on cost.
+      prefix caching (reusing work for a repeated prompt start),
+      history summarisation — is the biggest available lever
+      on cost.
 
    2. History grows every turn, so turn 8 costs far more than
-      turn 1. Cost per conversation is superlinear in length.
+      turn 1. Cost per conversation is superlinear in length:
+      a conversation twice as long costs more than twice as much.
 ```
 :::
 
@@ -186,9 +188,9 @@ That second point is why chat products cap history length, summarise older turns
 
 **Budget the context window explicitly.** System prompt + retrieved documents + history + user message + *room for the response*. That last term is the one people forget, and running out of room mid-generation truncates the answer.
 
-**Put the stable content first.** Prefix caching means an unchanged prefix can be reused rather than recomputed. Putting the system prompt first and volatile content last turns most of every request into a cache hit — worth a large fraction of both cost and time-to-first-token. This gets developed properly in the KV cache material.
+**Put the stable content first.** Prefix caching means an unchanged prefix can be reused rather than recomputed. The cache only matches from the very first token onward, so one changed token early on invalidates everything after it. Putting the system prompt first and volatile content (the user's message, fresh documents) last turns most of every request into a cache hit. That saves a large fraction of both cost and **time-to-first-token** — how long the user waits before the first word of the answer appears. This gets developed properly in the KV cache material.
 
-**Rate limit on tokens, not requests.** A request generating 4,000 tokens costs two hundred times one generating 20. An RPS limit does not describe this workload at all.
+**Rate limit on tokens, not requests.** A request generating 4,000 tokens costs two hundred times one generating 20. A requests-per-second (RPS) limit counts both as "one request", so it does not describe this workload at all.
 
 :::exercise Measure, don't estimate
 1. Take a 500-word English article, a 500-word code file, and a 500-word JSON document. Estimate tokens for each at 0.75 words/token, then count with a real tokenizer. How far off were you on each?

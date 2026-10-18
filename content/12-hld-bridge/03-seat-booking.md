@@ -69,7 +69,7 @@ The decision to narrate:
      HELD      → AVAILABLE  on release, expiry, or failed payment
 ```
 
-Everything correctness-related in this problem is that right-hand column: **a change happens only if the current state is what you thought it was.** That's compare-and-set, and it's the same sentence in memory and in SQL.
+Everything correctness-related in this problem is that right-hand column: **a change happens only if the current state is what you thought it was.** That's compare-and-set: check the current value and swap in the new one as a single indivisible step, so if anyone changed it in between, your swap fails instead of overwriting them. It's the same sentence in memory and in SQL.
 
 ## 4 · Holding a seat, one server (18–26)
 
@@ -96,7 +96,7 @@ class ShowSeat {
 }
 ```
 
-Notice `isAvailableAt(now)`: **an expired hold counts as available.** Expiry is judged when the seat is read, rather than depending on a timer having fired. A background sweeper then exists only to keep the displayed map tidy — not for correctness. Say that distinction out loud; it's the difference between a design that survives a dead scheduler thread and one that doesn't.
+Notice `isAvailableAt(now)`: **an expired hold counts as available.** Expiry is judged when the seat is read, rather than depending on a timer having fired. A background sweeper — a job that runs every so often and resets expired holds to AVAILABLE — then exists only to keep the displayed map tidy, not for correctness. Say that distinction out loud; it's the difference between a design that survives a dead scheduler thread and one that doesn't.
 
 ### Four seats together, or none
 
@@ -125,7 +125,7 @@ class BookingService {
 }
 ```
 
-Two things to say while writing it. **Sort the seat IDs**, so two people grabbing overlapping seats always take them in the same order and can't deadlock. And **the rollback loop is a compensating action** — undoing earlier steps by hand because there's no transaction spanning them. That's the small-scale version of a saga; see [Distributed Transactions](../distributed/distributed-transactions.html).
+Two things to say while writing it. **Sort the seat IDs**, so two people grabbing overlapping seats always take them in the same order and can't deadlock — where Alice holds F12 and waits for F13 while Bob holds F13 and waits for F12, forever. And **the rollback loop is a compensating action** — undoing earlier steps by hand because there's no transaction spanning them. That's the small-scale version of a saga; see [Distributed Transactions](../distributed/distributed-transactions.html).
 
 ## 5 · Payment, and not charging twice (26–33)
 
@@ -155,12 +155,12 @@ Three failure cases to raise before you're asked:
 :::goat The hold is the whole design
 Without it you have two bad options: lock the seats for the entire payment (which can take a minute, and people abandon), or take the money and then discover the seat is gone.
 
-The hold turns a hard distributed-transaction problem into **a short lease plus an undo** — a bounded window where a seat is neither free nor sold. Every ticketing, ride-hailing and inventory system does some version of this. If you take one transferable idea from this page, take that one.
+The hold turns a hard distributed-transaction problem into **a short lease plus an undo**. A lease is a claim that expires on its own if nobody renews it; the undo is releasing the seats if payment fails. Together they give a bounded window where a seat is neither free nor sold. Every ticketing, ride-hailing and inventory system does some version of this. If you take one transferable idea from this page, take that one.
 :::
 
 ## 6 · Now with five servers (33–40)
 
-This is the switch the interviewer is waiting for. `AtomicReference` lives in one program's memory; with five servers each has its own copy, and both sell the seat. The answer moves down a layer, and the *shape* is identical:
+This is the switch the interviewer is waiting for. `AtomicReference` lives in one program's memory. With five servers, each has its own copy of the seat's state, so two servers can each see the seat as free and both sell it. The answer moves down a layer, and the *shape* is identical:
 
 ```sql
 -- The same compare-and-set, written in SQL.
@@ -178,12 +178,12 @@ UPDATE show_seats
 Four points, in this order:
 
 1. **The row is the lock.** A single conditional `UPDATE` is atomic in any relational database, so you don't need a separate distributed lock — and saying so shows judgement. Wrap the multi-seat case in one transaction, and keep sorting the IDs so rows are always locked in the same order.
-2. **Splitting the data is natural.** Everything for a show is keyed by show, so split by show. One wildly popular show is a hot spot, but it's bounded by the number of seats — the "10,000 people, one seat" storm is a *read* storm, not a write storm.
+2. **Splitting the data is natural.** Everything for a show is keyed by show, so split by show. One wildly popular show is a hot spot, but it's bounded by the number of seats. A 300-seat show can only ever have 300 successful bookings, so when 10,000 people pile in, almost all of that traffic is people *viewing* the seat map — a read storm the cache absorbs, not a write storm on the database.
 3. **Reads and writes take different paths.** The seat map comes from a cache that may be a second stale, with a "seats may have gone" note in the UI; the booking write always goes to the real database. Optimistic display, authoritative write. See [Caching](../building-blocks/caching.html).
 4. **Expiry at scale.** Judging expiry in the `WHERE` clause keeps correctness independent of any sweeper. A periodic job then flips expired rows back purely so the cached map and the analytics look right.
 
 :::trap Don't reach for a Redis lock first
-A common answer is "I'd take a distributed lock in Redis". It works, but it's more machinery than a conditional `UPDATE` on the row you were about to write anyway, and it adds failure modes: the lease can expire mid-operation, clocks drift, and you need fencing tokens to be safe.
+A common answer is "I'd take a distributed lock in Redis". It works, but it's more machinery than a conditional `UPDATE` on the row you were about to write anyway, and it adds failure modes: the lock can expire while a slow server is still working, clocks on different machines disagree, and you need fencing tokens (an increasing number issued with each lock, so the database can reject writes from a holder whose lock has already passed to someone else) to be safe.
 
 Use a distributed lock when the thing you're protecting *isn't* a row you can conditionally update. Showing you know the difference is the point. See [Distributed Locks](../building-blocks/distributed-locks.html).
 :::
@@ -197,7 +197,7 @@ Use a distributed lock when the thing you're protecting *isn't* a row you can co
 > "Pricing is a strategy keyed on category and show — the same 'thing that varies' as in every other problem here. Early-bird and surge pricing become new implementations without touching the seat logic."
 
 **"Group bookings that must be together."**
-> "That's a rule about which seats to offer: find a run of k free seats in one row. A bitmap per row makes that a fast bit-scan, cheap enough to do on every request."
+> "That's a rule about which seats to offer: find a run of k free seats in one row. A bitmap per row — one bit per seat, 1 for taken and 0 for free — turns that into scanning for k zero bits in a row, cheap enough to do on every request."
 
 **"Cancellations and refunds."**
 > "`BOOKED → CANCELLED` puts the show-seats back to available and issues a refund through the same idempotency-keyed path. How much you refund is a policy — another strategy, based on how close to showtime it is."

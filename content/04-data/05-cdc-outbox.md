@@ -37,7 +37,7 @@ The obvious implementation is broken:
 
 Two systems, no shared transaction. You cannot make two independent writes atomic by ordering them cleverly — there is always a window.
 
-**And you can't fix it with a distributed transaction.** [2PC](../03-distributed/distributed-transactions.html) across a database and a message broker is possible in theory, unavailable in most stacks, and blocks under coordinator failure. It's the wrong tool.
+**And you can't fix it with a distributed transaction.** [2PC](../03-distributed/distributed-transactions.html) across a database and a message broker is possible in theory, unavailable in most stacks, and blocks under coordinator failure: if the process coordinating the commit dies at the wrong moment, both the database and the broker are left holding locks, waiting for a decision that never arrives. It's the wrong tool.
 
 The insight: **you don't need two atomic writes. You need one write, and a reliable way to derive the second from it.**
 
@@ -65,7 +65,7 @@ The outbox is just a mailbox: the transaction drops a letter in it, and someone 
 
 Now atomicity is a *local* transaction — trivially guaranteed. The event either exists alongside the order or neither exists.
 
-**The relay gives at-least-once delivery**, which is exactly right: publishing can fail and be retried; a crash between publishing and marking means a duplicate, which [idempotent consumers](../03-distributed/idempotency.html) handle.
+**The relay gives at-least-once delivery** — every event is published, but some may be published twice. That's exactly right. If publishing fails, the row is still unmarked, so the relay simply retries. If the relay publishes and then crashes before marking the row, it publishes the same event again after restarting. That duplicate is harmless as long as consumers are [idempotent](../03-distributed/idempotency.html) — processing the same event twice has the same effect as processing it once.
 
 ### Two ways to run the relay
 
@@ -76,7 +76,9 @@ Now atomicity is a *local* transaction — trivially guaranteed. The event eithe
 :::trap The ordering detail people miss
 With polling by auto-increment ID, a subtle bug: transaction A gets ID 100 and transaction B gets ID 101, but B **commits first**. A poller reading "everything above my last-seen ID" can read 101, advance its cursor, and then never see 100 when it commits a moment later.
 
-Fixes: poll by "unpublished" status rather than by a monotonic cursor (so nothing can be skipped), or read from the transaction log where entries appear in commit order. Raising this unprompted is a strong depth signal — it's a real bug that ships regularly.
+The root cause: IDs are handed out when a transaction *starts* inserting, but rows only become visible when it *commits*, and those two orders can differ.
+
+Fixes: poll by "unpublished" status rather than by a cursor that only moves forward (a row that commits late is still unpublished, so it gets picked up next time), or read from the transaction log where entries appear in commit order. Raising this unprompted is a strong depth signal — it's a real bug that ships regularly.
 :::
 
 ## Change Data Capture
@@ -105,10 +107,10 @@ The appeal: your application code doesn't change at all. It writes rows as it al
 
 **Costs and constraints:**
 
-- **Events mirror your schema**, not your domain. Consumers become coupled to your table structure — a real problem, since you can no longer rename a column freely. This is the strongest argument for the outbox pattern *even when you have CDC*: the outbox lets you publish a deliberately designed event, while CDC publishes whatever your tables look like.
-- **Operational setup** — replication slots, permissions, log retention. A stalled consumer holding a replication slot open prevents WAL cleanup and can **fill the primary's disk**, taking down the database. This is a genuine production hazard and an excellent detail to mention.
-- **Schema changes** ripple to consumers; you want a schema registry with compatibility rules.
-- **Deletes and TTL expiries** may appear differently than you expect.
+- **Events mirror your schema**, not your domain. A CDC event says "row in `orders` changed: `status_cd` went from 2 to 3", not "OrderShipped". Consumers become coupled to your table structure — a real problem, since you can no longer rename a column or split a table without breaking them. This is the strongest argument for the outbox pattern *even when you have CDC*: the outbox lets you publish a deliberately designed event, while CDC publishes whatever your tables look like.
+- **Operational setup** — replication slots, permissions, log retention. A **replication slot** is Postgres's bookmark for a log reader: it promises to keep every WAL segment the reader hasn't consumed yet. So if the CDC consumer stalls, the database keeps all WAL from that point on and can **fill the primary's disk**, taking down the database. This is a genuine production hazard and an excellent detail to mention.
+- **Schema changes** ripple to consumers. You want a **schema registry** — a service that stores each version of the event format and rejects a change that would break existing consumers (such as removing a field they read).
+- **Deletes and TTL expiries** may appear differently than you expect. A delete event may carry only the row's key and none of its old values unless you configure the table to log them, and some databases emit nothing at all when a row silently expires by TTL.
 
 **The combination that's best in practice:** write to an outbox table for *deliberate, well-designed domain events*, and use CDC to tail that outbox table. You get the low latency and guaranteed capture of CDC with the clean, decoupled contract of the outbox. This is the answer that actually holds up under scrutiny.
 
@@ -118,7 +120,7 @@ The appeal: your application code doesn't change at all. It writes rows as it al
 
 **2. Cache invalidation.** Rather than each write path remembering to invalidate, a CDC consumer invalidates on every change. Nothing is forgotten because nothing has to remember.
 
-**3. Cross-service integration** without the source service knowing its consumers.
+**3. Cross-service integration** without the source service knowing its consumers. The orders service just writes orders; a new loyalty-points service can start reading the change stream without anyone touching the orders code.
 
 **4. The strangler pattern.** Migrating off a legacy system: stream its changes into the new one, run both in parallel, verify equivalence, then cut over. CDC is the standard mechanism for large migrations with no downtime.
 
@@ -142,7 +144,7 @@ Consequences to design around:
 - A user may write and not immediately see the change in search or a derived view. If that matters, read the user's own recent items from the primary and merge — a targeted [read-your-writes](../01-fundamentals/consistency-models.html) fix rather than making the whole pipeline synchronous.
 - **Monitor consumer lag in time**, not message count. "We're 4 minutes behind" maps to user impact; "12,000 messages" doesn't.
 - Consumers must be **idempotent** — the pipeline is at-least-once end to end.
-- Consumers must tolerate **out-of-order arrival** across different keys. Order is only guaranteed per partition, so partition by the entity's ID.
+- Consumers must tolerate **out-of-order arrival** across different keys. Brokers like Kafka only guarantee order within one partition. So partition by the entity's ID: every event for order 42 then goes to the same partition and arrives in order, even if events for order 42 and order 43 interleave unpredictably.
 
 ## Comparison
 

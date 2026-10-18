@@ -24,7 +24,7 @@ Google interviewers tend to probe *why* rather than *what*. Expect to be pushed 
 
 **What comes up disproportionately:**
 - [Consensus](../03-distributed/consensus.html), replication, and consistency models — including the ability to explain why a choice is correct, not just that it is.
-- Precise definitions. Being sloppy about "consistency" (CAP's C vs ACID's C) is noticed.
+- Precise definitions. Being sloppy about "consistency" is noticed — the word means different things in CAP (every reader sees the latest write) and in ACID (a transaction never leaves the data breaking its rules).
 - Capacity estimation, done carefully and used.
 - Large-scale data processing and indexing.
 
@@ -64,7 +64,7 @@ Amazon's system design interviews are more likely to include operational and cos
 
 **Style:** expect the interviewer to probe *ownership* — "how would you know this was broken?", "what would you do at 3am?", "how much does this cost?" Behavioural threads may weave into the technical discussion.
 
-**Preparation adjustment:** for every design, prepare the operational story — what you monitor, how you deploy, what the failure runbook says, and what it costs. Mention **reconciliation** and **dead letter queues** where relevant. Be ready to justify complexity in terms of customer benefit.
+**Preparation adjustment:** for every design, prepare the operational story — what you monitor, how you deploy, what the failure runbook says, and what it costs. Mention **reconciliation** (a periodic job that compares two records of the same thing — say, your orders and the payment provider's — and fixes mismatches) and **dead letter queues** (a side queue where messages that keep failing are parked for a human to inspect, instead of blocking everything behind them) where relevant. Be ready to justify complexity in terms of customer benefit.
 
 ## Netflix
 
@@ -74,7 +74,7 @@ Amazon's system design interviews are more likely to include operational and cos
 - [Backpressure, circuit breakers, and graceful degradation](../03-distributed/backpressure.html) — this is core to their engineering culture.
 - [CDN](../02-building-blocks/cdn.html) and media delivery.
 - Chaos engineering and failure injection.
-- Microservices at scale, and the availability tax that comes with them.
+- Microservices at scale, and the availability tax that comes with them: if one request passes through ten services that are each up 99.9% of the time, the whole request succeeds noticeably less often than any single service does.
 
 **Style:** senior-heavy, with an expectation that you've thought hard about failure. Fewer candidates, deeper conversations.
 
@@ -86,24 +86,24 @@ Amazon's system design interviews are more likely to include operational and cos
 
 **What comes up disproportionately:**
 - [Geospatial indexing](../02-building-blocks/geospatial.html) and proximity search.
-- High-frequency location updates and the ephemeral/durable data split.
+- High-frequency location updates and the ephemeral/durable data split — a driver's position every few seconds is short-lived data that only needs to sit in memory, while trips and payments are permanent records that must be stored safely.
 - Matching algorithms and state machines with money attached.
 - Surge/pricing as a streaming aggregation problem.
 
-**Preparation adjustment:** the [Ride Sharing](../05-case-studies/ride-sharing.html) case study is the centrepiece. Know why straight-line distance is the wrong ranking metric and why location data doesn't go in a durable database.
+**Preparation adjustment:** the [Ride Sharing](../05-case-studies/ride-sharing.html) case study is the centrepiece. Know why straight-line distance is the wrong ranking metric (a driver 500 m away across a river can be 15 minutes away by road) and why location data doesn't go in a durable database (it's millions of writes a second, and each value is useless seconds later).
 
 ## Stripe / payments companies
 
 **Emphasis: correctness, ledgers, and idempotency.**
 
 **What comes up disproportionately:**
-- Double-entry ledgers and immutable records.
+- Double-entry ledgers and immutable records — every money movement is written as a matching debit and credit, and entries are never edited, only added.
 - [Idempotency](../03-distributed/idempotency.html) where duplicates cost real money.
 - [Sagas](../03-distributed/distributed-transactions.html) across external providers.
 - Reconciliation and auditability.
 - API design quality — they care about this more than most.
 
-**Preparation adjustment:** the [Payment System](../05-case-studies/payment-system.html) case study, and be ready to lead with the data model rather than the architecture. "Never store money as a mutable balance" should be reflexive.
+**Preparation adjustment:** the [Payment System](../05-case-studies/payment-system.html) case study, and be ready to lead with the data model rather than the architecture. "Never store money as a mutable balance" should be reflexive: instead of one `balance` number you overwrite, you keep the list of ledger entries and compute the balance from them, so every change can be traced and audited.
 
 ## Microsoft / Apple / others
 

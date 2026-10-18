@@ -87,7 +87,7 @@ The model needs relevant code, and the repository is far too large to send.
 
 **Recency beats similarity.** Files the developer touched in the last few minutes are far more predictive than semantically similar files elsewhere. A simple recency-ordered list of open and recently-edited buffers outperforms elaborate retrieval in most cases — and costs almost nothing to compute.
 
-For cross-file understanding, a [retrieval](rag-system.html) index over the repository helps, but it must be **fast**. A 100ms retrieval step consumes half the budget. Keep the index local to the editor or extremely close, and prefer cheap lexical matching over an embedding round trip when the budget is this tight.
+For cross-file understanding, a [retrieval](rag-system.html) index over the repository helps, but it must be **fast**. A 100ms retrieval step consumes half the budget. Keep the index local to the editor or extremely close, and prefer cheap lexical matching (matching on identical words and identifiers) over a call to an embedding model when the budget is this tight.
 
 ## Phase 4 — Serving under a tight budget
 
@@ -109,7 +109,7 @@ For cross-file understanding, a [retrieval](rag-system.html) index over the repo
    └────────────────────────────────────────────┘
 ```
 
-**Terminate close to the user.** Cross-continent round trips alone would blow the budget. This is one of the few AI workloads where edge presence is a hard requirement rather than an optimization.
+**Terminate close to the user.** The editor's encrypted (TLS) connection should end at a nearby edge server — a *point of presence*, or PoP — rather than at a data centre on another continent. Setting up and using a connection costs several round trips, and cross-continent round trips alone would blow the budget. This is one of the few AI workloads where edge presence is a hard requirement rather than an optimization.
 
 **Shed, don't queue.** When saturated, return "no suggestion" immediately. A missing suggestion is invisible — the developer keeps typing and never knows. A suggestion arriving 900ms late is actively disruptive, because it appears after they've moved on. This inverts the usual [backpressure](../distributed/backpressure.html) instinct: here, failing fast is genuinely better than serving late.
 
@@ -132,7 +132,7 @@ Uptime tells you the service answered. It says nothing about whether the answers
    COST              per accepted suggestion, not per request
 ```
 
-**Cost per *accepted* suggestion is the honest number.** If most requests are cancelled and a minority of shown suggestions are accepted, then your cost per useful outcome is many multiples of your cost per request. Optimizing raw request cost while acceptance drops is a net loss — and tracking the composite metric is what prevents that.
+**Cost per *accepted* suggestion is the honest number.** If most requests are cancelled and a minority of shown suggestions are accepted, then your cost per useful outcome is many multiples of your cost per request. Say you switch to a cheaper model and cost per request falls by 20%, but acceptance drops by half. Each useful suggestion now costs more than before, even though the per-request number looks better. Tracking cost per accepted suggestion catches that.
 
 **Acceptance rate is also a quality regression detector.** A model or prompt change that hurts quality shows up here within hours, long before anyone files a complaint.
 

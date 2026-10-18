@@ -85,7 +85,7 @@ The number of concurrent requests a GPU can serve is set by how much KV cache fi
 Saying this early reframes the entire conversation, and it's the single highest-value observation in this build. The reflex is to reach for "add more GPUs" without first establishing what is actually scarce.
 :::
 
-Modern models shrink the per-token figure, though never enough to change the conclusion. **Grouped-query attention** lets several query heads share one set of keys and values — Llama 3 70B keeps 8 KV heads instead of 64, cutting the cache about 8×, to roughly 320 KB per token. **Multi-head latent attention** (DeepSeek-V2 and V3) compresses keys and values into a small latent vector. Context windows grew even faster than these savings, so memory is still the constraint.
+Modern models shrink the per-token figure, though never enough to change the conclusion. Attention runs as many parallel *heads*, and normally each head keeps its own keys and values. **Grouped-query attention** lets several query heads share one set of keys and values — Llama 3 70B keeps 8 KV heads instead of 64, cutting the cache about 8×, to roughly 320 KB per token. **Multi-head latent attention** (DeepSeek-V2 and V3) compresses keys and values into a small latent vector. Context windows grew even faster than these savings, so memory is still the constraint.
 
 ## Phase 3 — Continuous batching
 
@@ -174,9 +174,9 @@ A model too large for one GPU must be split.
                      → introduces pipeline bubbles
 ```
 
-Rule of thumb: tensor parallelism inside a node where the interconnect is fast, pipeline parallelism across nodes where it isn't. Both add latency, so use the smallest split the model actually requires.
+Rule of thumb: tensor parallelism inside a node where the interconnect is fast, pipeline parallelism across nodes where it isn't. Pipeline parallelism has a cost of its own: *bubbles*, stretches where a stage sits idle waiting for the previous stage to hand over work. Both approaches add latency, so use the smallest split the model actually requires.
 
-**Speculative decoding** is the other big lever. Since decode is memory-bandwidth-bound, verifying several tokens costs barely more than generating one. So: have a small fast model draft *k* tokens, then have the large model verify them all in a single pass. Accepted drafts are free; rejected ones cost one wasted pass. When the draft model is decent, this cuts latency substantially with no change in output distribution.
+**Speculative decoding** is the other big lever. Since decode is memory-bandwidth-bound, verifying several tokens costs barely more than generating one. So: have a small fast model draft *k* tokens, then have the large model verify them all in a single pass. Accepted drafts are free; rejected ones cost one wasted pass. When the draft model is decent, this cuts latency substantially. The output quality doesn't change: the large model rejects any token it wouldn't have produced itself, so the text is statistically the same as running the large model alone.
 Newer variants such as **EAGLE-3** (2025) drop the separate model: a small draft head reads the large model's own internal features, which makes drafts accurate enough that most are accepted.
 
 ## Phase 6 — Serving architecture
@@ -212,7 +212,7 @@ Newer variants such as **EAGLE-3** (2025) drop the separate model: a small draft
 
 **Rate limit on tokens, not requests.** One request generating 4,000 tokens costs vastly more than one generating 20. RPS limits are meaningless here — this is a genuine difference from every earlier build in this atlas.
 
-**Route by cache affinity.** Sending a conversation's next turn to the replica that already holds its KV prefix turns an expensive prefill into a cache hit. This is [consistent hashing](../building-blocks/consistent-hashing.html) on conversation ID, with a load-based escape hatch so a hot replica isn't overwhelmed.
+**Route by cache affinity.** Sending a conversation's next turn to the replica that already holds its KV prefix turns an expensive prefill into a cache hit. This is [consistent hashing](../building-blocks/consistent-hashing.html) on conversation ID, with a load-based escape hatch: if the preferred replica is already overloaded, send the request elsewhere and pay for the prefill, rather than piling more onto a hot replica.
 
 **Stream over SSE.** Generation is inherently incremental and one-directional; [SSE](../building-blocks/realtime.html) gives you streaming plus automatic reconnection without WebSocket complexity.
 
@@ -247,7 +247,7 @@ Standard latency metrics don't describe this workload.
 
 ## What you'd cut for v1
 
-Speculative decoding, multi-node parallelism, prefix caching, priority lanes. Ship: one model on one GPU with continuous batching and paged attention, SSE streaming, token-based rate limiting. Continuous batching alone gets you most of the available throughput.
+Speculative decoding, multi-node parallelism, prefix caching, priority lanes. Ship: one model on one GPU with continuous batching and paged attention (the paged KV cache from Phase 4), SSE streaming, token-based rate limiting. Continuous batching alone gets you most of the available throughput.
 
 ## Explaining the design
 

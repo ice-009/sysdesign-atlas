@@ -82,7 +82,7 @@ When a provider returns errors or rate-limit responses (HTTP 429), the gateway c
 2. **Fallback models are not equivalent.** A prompt tuned for one model can behave differently on another — formatting, tool calls, refusals and length all shift. Fallback is a quality decision: test the backup model on your evaluation set before trusting it in an outage.
 3. **Streams can only fail over before the first token.** Once part of an answer has reached the user, switching providers means either restarting the answer visibly or stitching two models' text together. Fail over freely before streaming starts; after that, report the error.
 
-**Retry carefully.** A retried generation costs full price again and may produce a different answer. Retry on errors that clearly happened *before* generation (connection refused, 429 with a retry-after hint), with backoff and jitter, under a retry budget — never blindly on a timeout mid-stream. Unbounded retries through a shared gateway are exactly how a provider slowdown becomes a [retry storm](../03-distributed/metastable-failures.html).
+**Retry carefully.** A retried generation costs full price again and may produce a different answer. Retry on errors that clearly happened *before* generation (connection refused, 429 with a retry-after hint), with backoff and jitter, under a retry budget (a cap on how much of your traffic may be retries — say 10%) — never blindly on a timeout mid-stream. Unbounded retries through a shared gateway are exactly how a provider slowdown becomes a [retry storm](../03-distributed/metastable-failures.html): every caller retries at once, the struggling provider receives two or three times its normal load, and it slows down further.
 
 ### Guardrails and logging
 

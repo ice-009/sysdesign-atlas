@@ -20,7 +20,7 @@ Not precision. **Estimation exists to make architectural decisions.**
 If your calculation says 500 GB of data, that's one database. If it says 500 TB, that's a sharded cluster with a completely different design. The estimate is only worth doing when it flips a decision: size the storage because it determines whether you shard; skip precise CPU numbers because they don't change the architecture.
 
 :::trap Estimation theater
-The failure mode is spending eight minutes computing memory bandwidth to three significant figures, then never referencing the number again. That's pure clock burn and it reads as poor prioritization. Estimate what you'll *use*. State that's what you're doing.
+The failure mode is spending eight minutes computing memory bandwidth to three significant figures, then never referencing the number again. That's eight minutes of a 45-minute interview gone, and it reads as poor prioritization. Estimate what you'll *use*. State that's what you're doing.
 :::
 
 ## Numbers to memorize
@@ -76,7 +76,7 @@ The failure mode is spending eight minutes computing memory bandwidth to three s
                                                events/flash sales)
 ```
 
-**2. Storage.** QPS_write × bytes_per_item × seconds — then multiply by replication factor and add index overhead.
+**2. Storage.** QPS_write × bytes_per_item × seconds — then multiply by the replication factor (how many copies of the data you keep, usually 3) and add index overhead (the extra space the database's indexes take).
 
 ```diagram
      storage/day   = writes/day × bytes_per_write
@@ -115,7 +115,7 @@ The failure mode is spending eight minutes computing memory bandwidth to three s
   With 3× replication                      ≈ 175 PB/year
 ```
 
-**Decision:** 160 TB/day rules out any database-resident blob storage instantly. This goes to object storage (S3-class) with only metadata in a database. That's the architectural fork the number bought us.
+**Decision:** 160 TB/day instantly rules out storing the image files themselves inside the database. They go to object storage (a service like Amazon S3, built for huge numbers of large files), and the database holds only metadata — who uploaded what, when, and where the file lives. That's the architectural fork the number bought us.
 
 **Metadata storage** (the part in a real database):
 
@@ -135,7 +135,7 @@ The failure mode is spending eight minutes computing memory bandwidth to three s
   Ingress: 3,000 QPS × 1.6 MB                     = 4.8 GB/s
 ```
 
-**Decision:** 150 GB/s egress is ~1.2 Tbps. No origin fleet serves that economically — this *must* be CDN-served, and the CDN hit rate becomes a primary design metric rather than an optimization.
+**Decision:** 150 GB/s egress is ~1.2 Tbps. No origin fleet (your own servers) serves that economically — this *must* be CDN-served. The CDN *hit rate* — the share of requests the CDN answers from its own copy without asking your servers — becomes a primary design metric rather than an optimization. At 95% hits your servers ship 7.5 GB/s; at 80% they ship 30 GB/s.
 
 **Cache sizing:**
 
@@ -181,7 +181,7 @@ So: **DAU × actions, drop five zeros.** 500M DAU × 50 actions = 25 × 10⁹ �
 - **Forgetting index overhead.** Indexes commonly add 20–50% on top of table size, and they're the part that must stay in RAM to be fast.
 - **Sizing for average, not peak.** Averages don't page you at 3am.
 - **Using exact numbers.** 86,400 is worse than 10⁵ here. Round early, round hard, and *say* you're rounding — precision that isn't used is a tell that you don't know which numbers matter.
-- **Not stating assumptions.** State the assumption before the arithmetic — "assuming 500M DAU and a 100:1 read/write ratio" — so that a disagreement lands on the input rather than invalidating everything downstream of it.
+- **Not stating assumptions.** State the assumption before the arithmetic — "assuming 500M DAU and a 100:1 read/write ratio". Then if the interviewer thinks 500M is wrong, they correct that one input and you rerun the numbers, instead of your whole answer looking wrong.
 
 ## The 60-second version
 

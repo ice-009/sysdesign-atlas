@@ -50,7 +50,7 @@ The discrepancies are usually mundane and invisible:
 - Training uses a nightly snapshot; serving uses live data that's 4 hours ahead.
 - Training fills nulls with the column mean; serving fills with zero.
 - Timezone handling differs between the Spark job and the service.
-- A categorical value present in training data no longer exists, and the encoder maps it to a different index.
+- A categorical value present in training data no longer exists, and the encoder maps it to a different index. Categories are fed to the model as numbers based on their position in a list, so if the list changes, "electronics" might arrive as category 4 instead of 5 — and the model reads it as a different category entirely.
 
 :::goat Skew is not a bug you fix — it's a property you design out
 Every one of those examples is a *reasonable* implementation choice made twice by different people. Code review does not catch them, because both implementations are individually correct.
@@ -84,16 +84,17 @@ The diagnostic when you suspect skew: log the actual feature vectors at serving 
        "customer_lifetime_value" as of today
        → includes purchases made AFTER the transaction
        → the model learns from the future
-       → offline AUC is spectacular, production is useless
+       → offline AUC (a standard accuracy score) is
+         spectacular, production is useless
 
    ✓ RIGHT — as-of join at the event timestamp
        "customer_lifetime_value" as it was at 09:15 on 14 March
        → exactly what serving will see
 ```
 
-This is **label leakage**, and it is the most common cause of a model that performs brilliantly offline and fails in production. It's also the same problem as a [temporal join](../04-data/stream-processing.html) in stream processing, and it requires the same machinery: versioned feature history with as-of semantics, not a current-value lookup.
+This is **label leakage**, and it is the most common cause of a model that performs brilliantly offline and fails in production. It's also the same problem as a [temporal join](../04-data/stream-processing.html) in stream processing, and it requires the same machinery: a stored history of every value each feature has had, queried **as of** a timestamp ("what was this customer's lifetime value at 09:15 on 14 March?"), not a lookup of the current value.
 
-**The online store** is a straightforward low-latency key-value problem — Redis, DynamoDB, or similar — with two demanding requirements: p99 under a few milliseconds (a scoring request may fetch 200 features), and freshness matching the feature's declared SLA.
+**The online store** is a straightforward low-latency key-value problem — Redis, DynamoDB, or similar — with two demanding requirements: p99 under a few milliseconds (a scoring request may fetch 200 features), and freshness matching the feature's declared SLA — if the definition says "updated within 5 minutes", the online value must never be older than that.
 
 **Materialisation** keeps them in sync. Batch features (daily aggregates) come from a scheduled job writing both stores. Streaming features ("transactions in the last 5 minutes") come from a [stream processor](../04-data/stream-processing.html) writing the online store continuously, with the same computation logged to the offline store for future training.
 
@@ -103,7 +104,7 @@ This is **label leakage**, and it is the most common cause of a model that perfo
 |---|---|---|
 | **When** | Scheduled — hourly, nightly | Per request |
 | **Latency** | Minutes to hours | Milliseconds |
-| **Cost** | Low; amortised, spot-friendly | Higher; provisioned for peak |
+| **Cost** | Low; one big job is cheaper per prediction, and it can run on cheap interruptible "spot" machines | Higher; provisioned for peak |
 | **Freshness** | As of the last run | Current |
 | **Complexity** | Low — a job that writes a table | Higher — a service with SLAs |
 | **Fits** | Churn scores, recommendations, forecasts | Fraud, pricing, ranking, personalisation |
@@ -164,7 +165,7 @@ The same [snapshot and time-travel](../04-data/lakehouse-and-batch.html) machine
 
 ## Serving patterns
 
-- **Embedded model.** Load into the application process. Lowest latency, no network hop; couples deployment of the model to deployment of the app.
+- **Embedded model.** Load into the application process. Lowest latency, no network hop; but it couples deployment of the model to deployment of the app — shipping a new model means redeploying the whole application.
 - **Model server.** A dedicated service (Triton, TorchServe, KServe). Independent deployment, better hardware utilisation, one network hop.
 - **Serverless.** Fine for low, spiky traffic; cold starts hurt.
 - **Edge.** On-device for privacy or offline operation; hard to update and hard to monitor.
@@ -176,7 +177,7 @@ Run the new model alongside the old on live traffic. Score everything with both.
 
 You get real production distribution coverage — including all the inputs your test set never contained — at zero user risk and the cost of extra compute. It catches feature pipeline bugs, distribution mismatches, and latency regressions before anyone is affected.
 
-It cannot catch anything requiring the new model's decisions to take effect (a fraud model's true positive rate depends on what it blocks). For that you need a controlled rollout. But shadow first, always.
+It cannot catch anything requiring the new model's decisions to take effect. In shadow mode the new fraud model's blocks never actually happen, so you can't see their consequences — the customers who complain about false declines, or the fraudsters who adapt to the new rules. For that you need a controlled rollout. But shadow first, always.
 :::
 
 :::exercise Design the platform

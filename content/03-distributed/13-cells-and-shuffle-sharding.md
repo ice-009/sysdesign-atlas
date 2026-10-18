@@ -48,7 +48,7 @@ A **cell** is a complete, independent instance of your service — its own load 
 
 What this buys:
 
-- **Bounded failures.** A database melting down, a memory leak, a poison request — each reaches one cell. With 20 cells, a cell-wide failure affects 5% of customers instead of 100%.
+- **Bounded failures.** A database melting down, a memory leak, a poison request (one whose contents crash whichever server handles it) — each reaches one cell. With 20 cells, a cell-wide failure affects 5% of customers instead of 100%.
 - **Safer deploys.** Roll out to one cell, watch it, then the next. Since [most outages are caused by change](../01-foundations/availability-slas.html), deploying cell by cell turns a fleet-wide incident into a one-cell incident.
 - **A known unit of scale.** You load-test one cell to its limit once. Growing means adding cells, not discovering how a single giant system behaves at a size nobody has run.
 - **Noisy-neighbour containment.** A customer that hammers the service hurts only its own cell's neighbours.
@@ -67,7 +67,7 @@ A clever router undoes the whole design — it becomes the shared component whos
 
 ### Choosing the partition key and the cell size
 
-**The key** is whatever every request carries and that groups data which belongs together — usually customer, tenant or account ID. Requests that need data from many cells (a global search, an admin report) don't fit the model; serve them from a separate system fed asynchronously from all cells.
+**The key** is whatever every request carries and that groups data which belongs together — usually customer, tenant or account ID. Requests that need data from many cells (a global search, an admin report) don't fit the model. Serve them from a separate system — say, a search index or reporting database — that every cell streams copies of its changes into in the background. That way a global query never reaches into the cells themselves.
 
 **The size** is a real trade-off:
 
@@ -142,7 +142,7 @@ The strongest designs use both: shuffle sharding inside each cell, cells across 
 
 ## Static stability
 
-One more idea travels with cells: a system should keep working **without needing to change anything** when part of it fails. If a cell or zone dies, the survivors shouldn't need to call a control plane, launch new capacity or rewrite routing tables in order to carry on — because those are exactly the systems most likely to be struggling during a large incident.
+One more idea travels with cells: a system should keep working **without needing to change anything** when part of it fails. If a cell or zone dies, the survivors shouldn't need to call a control plane (the management systems that launch servers, change configuration and update routing), launch new capacity or rewrite routing tables in order to carry on — because those are exactly the systems most likely to be struggling during a large incident.
 
 In practice: provision enough capacity in advance to absorb a failure, keep routing data cached locally, and treat control-plane changes (scaling, reconfiguring) as things that improve the situation later rather than things the data path depends on now.
 

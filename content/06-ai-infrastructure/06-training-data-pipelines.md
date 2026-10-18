@@ -38,6 +38,8 @@ That makes the data pipeline a first-class infrastructure system — and it is a
 :::derive The scale of the reduction
 ```
    Common Crawl, one monthly snapshot:  ~400 TB of WARC
+   (the raw web-archive format: full HTTP responses,
+    headers and HTML included)
 
      after HTML extraction         ~20-25%  →  ~90 TB of text
      after language filtering      ~40%     →  ~36 TB
@@ -68,7 +70,7 @@ Several independent filters, cheapest first so expensive ones see less data.
 |---|---|---|
 | **Language ID** | fastText classifier | Wrong-language or mixed-language documents |
 | **Heuristic quality** | Rules: mean word length, symbol ratio, fraction of lines ending in punctuation, stopword presence | Machine-generated pages, keyword spam, navigation dumps |
-| **Perplexity** | Score with a small model trained on known-good text | Text a language model finds bizarre |
+| **Perplexity** | Score with a small model trained on known-good text; perplexity measures how surprised the model is by each word | Text a language model finds bizarre (high perplexity) |
 | **Classifier** | Train on "high quality" (Wikipedia, books) vs random crawl | Low-value pages, at scale |
 | **Safety** | Classifiers plus blocklists | CSAM, extreme content, PII |
 | **Benchmark decontamination** | n-gram overlap against evaluation sets | Test-set leakage |
@@ -89,7 +91,7 @@ The stage with the most interesting systems content, and the one with the larges
 
 Two levels:
 
-**Exact duplicates** are easy in principle: hash every document, group by hash. At 10 billion documents that's a 10-billion-key shuffle — large but a standard batch problem. A Bloom filter as a pre-pass removes most singletons cheaply before the expensive exact check.
+**Exact duplicates** are easy in principle: hash every document, group by hash. At 10 billion documents that's a 10-billion-key shuffle — every record is sent across the cluster so that all documents with the same hash land on the same machine. That's large, but a standard batch problem. Most documents appear only once, so a Bloom filter makes a cheap first pass: it can quickly confirm "this hash has definitely not been seen before", and only the possible repeats go on to the expensive grouping step.
 
 **Near-duplicates** are the hard case, and the common one: the same article on twenty sites with different boilerplate, or a page with one word changed. Hashing doesn't help — change one character and the hash is entirely different — so you need a way to ask "are these two documents *mostly* the same?" without comparing every pair, which at 10 billion documents would be 50 quintillion comparisons.
 
@@ -106,9 +108,12 @@ Two levels:
 
       Key property: P(minhash_i(A) == minhash_i(B))
                       == Jaccard(A, B)
+      (Jaccard = shingles in common ÷ distinct shingles
+       across both documents.)
       So signature agreement estimates similarity.
 
-   3. LSH banding: split the k signatures into b bands of r.
+   3. LSH (locality-sensitive hashing) banding: split the k
+      signature values into b bands of r values each.
       Two documents are CANDIDATES if any band matches exactly.
 
       P(candidate) = 1 − (1 − s^r)^b     for similarity s
@@ -117,7 +122,9 @@ Two levels:
                        s=0.9 → 99.98% caught
                        s=0.8 →    90% caught
                        s=0.5 →     2% caught
-      → a tunable S-curve, steepest near (1/b)^(1/r) ≈ 0.74
+      → a tunable S-curve, steepest near (1/b)^(1/r) ≈ 0.74:
+        pairs well above that similarity are almost always
+        caught, pairs well below it almost never are
 
    4. Verify candidates exactly, then cluster and keep one.
 ```
@@ -144,7 +151,7 @@ This is the same family of idea as [Bloom filters](../02-building-blocks/bloom-f
 
 ## Tokenization and sharding at scale
 
-Tokenizing 15 trillion tokens is embarrassingly parallel and I/O-bound, so the engineering is about output format rather than speed.
+Tokenizing 15 trillion tokens is embarrassingly parallel — every document can be tokenized independently, so you just add machines — and I/O-bound, meaning reading and writing the data takes longer than the tokenizing itself. So the engineering is about output format rather than speed.
 
 ```diagram
    Output: fixed-size binary shards of token IDs
@@ -156,16 +163,18 @@ Tokenizing 15 trillion tokens is embarrassingly parallel and I/O-bound, so the e
    Why this shape:
 
      · uint32 (or uint16 for small vocabularies) is compact
-       and needs no parsing at load time — just mmap and read
+       and needs no parsing at load time — just mmap (map the
+       file straight into memory) and read
      · 500 MB shards are large enough to stream efficiently
        from object storage, small enough to distribute evenly
      · sequences are pre-packed to context length, so the
        loader never has to pad or concatenate
      · an index file records document boundaries, so you can
-       mask attention across documents if you want to
+       stop tokens attending to a different document packed
+       into the same sequence, if you want to
 ```
 
-**Document packing** is the detail that matters for efficiency. Training sequences are fixed length; documents are not. Padding each document to 4,096 tokens wastes an enormous fraction of compute. So documents are concatenated with a separator and cut at the context boundary — occasionally splitting a document, which is fine. Whether attention is masked at document boundaries is a modelling choice with a real efficiency cost.
+**Document packing** is the detail that matters for efficiency. Training sequences are fixed length; documents are not. Padding each document to 4,096 tokens wastes an enormous fraction of compute. So documents are concatenated with a separator and cut at the context boundary — occasionally splitting a document, which is fine. One sequence may then hold the end of a news article followed by the start of a recipe. Whether to block tokens in the recipe from attending to the article (masking at document boundaries) is a modelling choice, and the masking has a real efficiency cost.
 
 ## Mixing and curriculum
 
@@ -196,7 +205,7 @@ Six months after a training run, someone asks: what exactly was in it? Was a par
 Without provenance this is unanswerable, and it has real consequences — copyright and licensing questions, a takedown request, a contamination investigation, or simply trying to reproduce a result.
 
 Requirements to build in from the start:
-- **Content-address everything.** Hash inputs and outputs at each stage.
+- **Content-address everything.** Hash inputs and outputs at each stage, and identify each file by its hash. Identical data then always has the same ID, and any change — however small — produces a different one.
 - **Version every filter and its configuration**, in the artifact metadata.
 - **Snapshot the dataset**, using a table format with time travel ([lakehouse](../04-data/lakehouse-and-batch.html)) so "the data as of that date" is a real, retrievable object.
 - **Keep the document manifest** — the list of source IDs in the final corpus — even if you don't keep every intermediate.
@@ -208,7 +217,7 @@ Retrofitting provenance is close to impossible. This is a day-one design decisio
 
 The last mile, and a frequent cause of low MFU.
 
-- **The loader must never stall the GPU.** Prefetch several batches ahead, on separate threads, with pinned memory for fast host-to-device transfer.
+- **The loader must never stall the GPU.** Prefetch several batches ahead, on separate threads, with pinned memory (CPU memory locked in place so the GPU can copy from it directly) for fast host-to-device transfer.
 - **Shard assignment must be deterministic and resumable.** Rank *r* at step *s* must read exactly the same data on a resume, or you replay or skip data silently.
 - **Sequence-length balance matters.** If ranks get different amounts of real work, they become stragglers. Pre-packing to fixed length solves this by construction.
 - **Streaming from object storage** beats staging petabytes to local disk, provided you prefetch aggressively enough to hide the latency.

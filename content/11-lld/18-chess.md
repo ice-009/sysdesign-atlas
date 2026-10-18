@@ -14,7 +14,7 @@ unlocks: Using polymorphism where it genuinely fits, separating "how a piece mov
 3. To undo a move, is moving the piece back to its old square enough?
 :::
 
-Chess is a favourite for senior LLD rounds because the problem is familiar and the rules are deep. Nobody expects a chess engine in 45 minutes. The interviewer wants three things: **pieces modelled with polymorphism that pulls its weight**, a clean way to decide whether a move is legal, and a sensible answer for the awkward rules — castling, en passant, promotion. This page gives you all three in the order you'd present them.
+Chess is a favourite for senior LLD rounds because the problem is familiar and the rules are deep. Nobody expects a chess engine in 45 minutes. The interviewer wants three things: **pieces modelled with polymorphism that pulls its weight** — each piece class answering "where can I move?" its own way, so the game never needs a `switch` on piece type — a clean way to decide whether a move is legal, and a sensible answer for the awkward rules — castling, en passant, promotion. This page gives you all three in the order you'd present them.
 
 ## 1 · Requirements (0–5)
 
@@ -105,7 +105,7 @@ class Knight extends Piece {
 
 The `Pawn` is the awkward one — it moves forward but captures diagonally, may move two squares from its starting rank, and promotes on the last rank. It gets its own method; don't try to force it into the sliding pattern.
 
-**Say this:** *"Each piece knows its own movement. Rook, bishop and queen share one sliding routine and differ only in their directions, so adding a fairy piece that slides like a camel would be one line."* That's [open/closed](solid.html) with a concrete example — and polymorphism you can justify.
+**Say this:** *"Each piece knows its own movement. Rook, bishop and queen share one sliding routine and differ only in their directions, so adding a new sliding piece from a chess variant — one that slides in some new set of directions — would be one small class with one line in it."* That's [open/closed](solid.html) with a concrete example — and polymorphism you can justify.
 
 ## 4 · From candidate to legal — the one rule (20–27)
 
@@ -195,6 +195,7 @@ Each move is an object that knows how to apply and reverse itself — the **comm
 record Move(Position from, Position to, Piece piece, Piece captured,
             MoveKind kind, PieceType promotion) {}
 
+// halfmoveClock: moves since the last capture or pawn move (50-move draw rule)
 record UndoInfo(Move move, CastlingRights rightsBefore,
                 Position enPassantBefore, int halfmoveClockBefore) {}
 
@@ -249,7 +250,7 @@ Set up: White king e1, White rook e2, Black rook e8, Black king h8. White to mov
 
 ```recall
 Q: What three things does a chess LLD round look for?
-A: Polymorphism that earns its keep for pieces, a clean way to decide legality, and sensible handling of castling, en passant and promotion.
+A: Pieces that each know their own movement (polymorphism instead of a switch on piece type), a clean way to decide legality, and sensible handling of castling, en passant and promotion.
 
 Q: Why is GameState more than the board?
 A: Legality depends on whose turn it is, the four castling rights and the en passant square too — what FEN records.

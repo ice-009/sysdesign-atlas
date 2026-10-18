@@ -62,12 +62,14 @@ One unit runs through this whole page: **RTT**, the round trip time — how long
 :::goat The framing that lands
 "The dominant cost in this call path is round trips, not bytes and not CPU. So the design question is *how many round trips does one user action require* — and my job is to get that number down."
 
-That reframing leads directly to connection reuse, batching, pipelining, and colocating chatty services. It's a much better instinct than optimising the handler.
+That reframing leads directly to connection reuse, batching, pipelining (sending several requests without waiting for each reply), and colocating chatty services (putting services that call each other constantly in the same datacentre, or the same machine). It's a much better instinct than optimising the handler.
 :::
 
 ## TCP: congestion control and slow start
 
 TCP does not start sending at full speed. It has no idea what the network between you can carry, so it feels its way — sending a little, and doubling each round trip until something gets dropped. That ramp-up is called **slow start**, and it's why small responses feel instant while large ones feel sluggish even on a fast connection.
+
+TCP counts data in **segments** — one packet's worth, about 1.4 KB. The amount it's allowed to send before waiting for the other side to confirm receipt is the **congestion window**.
 
 ```diagram
    TCP SLOW START (initial window = 10 segments ≈ 14 KB)
@@ -88,7 +90,7 @@ Because the initial congestion window is ~10 segments (~14 KB), **the first 14 K
 This is the real reason "keep your critical HTML/CSS under 14 KB" was ever advice — it's a TCP fact, not a web-design preference. The same logic applies to API responses: a 12 KB response and a 20 KB response can be a full RTT apart.
 :::
 
-**Bandwidth-delay product** is the related idea worth carrying:
+**Bandwidth-delay product** is the related idea worth carrying. TCP never sends unlimited data: after sending up to a *window's* worth of bytes, it stops and waits for the receiver to acknowledge them. That acknowledgement takes a full round trip to arrive. So to keep a link busy, the window must hold at least as many bytes as the link can carry during one round trip:
 
 ```
    BDP = bandwidth × round-trip time
@@ -101,7 +103,7 @@ This is the real reason "keep your critical HTML/CSS under 14 KB" was ever advic
      64 KB / 0.1 s = 640 KB/s — 0.5% of the link.
 ```
 
-This is why long-distance bulk transfer needs window scaling, parallel streams, or a protocol that isn't TCP. A "slow transatlantic link" is very often a fast link with an unscaled window.
+The original TCP header can only express a window up to 64 KB; *window scaling* is the extension that lets it grow far larger. This is why long-distance bulk transfer needs window scaling, parallel streams, or a protocol that isn't TCP. A "slow transatlantic link" is very often a fast link where window scaling is off — the sender spends most of each round trip idle, waiting for acknowledgements.
 
 ## Head-of-line blocking, three times over
 
@@ -134,7 +136,7 @@ The same failure appears at three layers, and knowing which one you have determi
 }
 ```
 
-The third case is the one that bites in backend systems: **head-of-line blocking in a message queue partition**. A single *poison message* — one that fails every time it's processed — sits at the front of the queue and blocks every message behind it, no matter how many consumers you add. The fix is not parallelism; it's a dead-letter queue and a bounded retry policy. See [message queues](../02-building-blocks/message-queues.html).
+The third case is the one that bites in backend systems: **head-of-line blocking in a message queue partition** (a partition is one strictly ordered lane of a queue, processed in order). A single *poison message* — one that fails every time it's processed — sits at the front of the lane. Because messages must be handled in order, everything behind it waits, no matter how many consumers you add. The fix is not parallelism. It's a bounded retry policy (try a few times, then give up) plus a *dead-letter queue* — a side queue where the failing message is parked so the rest can flow. See [message queues](../02-building-blocks/message-queues.html).
 
 :::trap "HTTP/2 solved head-of-line blocking"
 It solved it at the HTTP layer and *concentrated* it at the TCP layer. Multiplexing — running many requests down a single connection at once — means one dropped packet stalls all 100 of them until it's re-sent.
@@ -152,17 +154,17 @@ On a clean datacenter network this is a good trade. On a lossy mobile network it
 | gRPC (HTTP/2) | Same as HTTP/2 | Yes, plus streaming | Internal service-to-service; binary, schema'd |
 | WebSocket | TCP + TLS + upgrade | One bidirectional stream | Server push, [realtime](../02-building-blocks/realtime.html) |
 
-QUIC's 0-RTT resumption is the notable one: a returning client can send application data in the *first packet*, eliminating handshake cost entirely. The catch is that 0-RTT data is replayable, so it must only carry idempotent requests — a direct application of [idempotency](../03-distributed/idempotency.html).
+QUIC's 0-RTT resumption is the notable one: a returning client can send application data in the *first packet*, eliminating handshake cost entirely. The catch is that 0-RTT data is *replayable*: an attacker who records that first packet can send it again, and the server will process it again. So it must only carry *idempotent* requests — ones where doing it twice has the same effect as doing it once, like "fetch my profile", never "charge my card". A direct application of [idempotency](../03-distributed/idempotency.html).
 
 ## TLS is cheap now, but not free
 
-The old advice that "TLS is expensive" is mostly obsolete. With AES-NI hardware acceleration, symmetric encryption runs at gigabytes per second and costs single-digit percent CPU.
+The old advice that "TLS is expensive" is mostly obsolete. Once a connection is set up, the data itself is encrypted with *symmetric* encryption (both sides share one key). Modern CPUs have dedicated instructions for it (AES-NI), so it runs at gigabytes per second and costs single-digit percent CPU.
 
 What still costs:
 
-- **The handshake.** One RTT for TLS 1.3, two for 1.2. This is latency, not CPU, and it's why session resumption and connection reuse matter.
-- **Asymmetric crypto on the handshake.** An RSA-2048 signature is ~1 ms of CPU. At 10,000 new connections/s that is 10 cores doing nothing but handshakes. ECDSA is roughly 10× cheaper — a genuinely free win.
-- **Certificate validation and OCSP.** A blocking OCSP lookup can add an entire uncached network round trip. OCSP stapling removes it.
+- **The handshake.** One RTT for TLS 1.3, two for 1.2. This is latency, not CPU, and it's why session resumption (a returning client skipping part of the handshake) and connection reuse matter.
+- **Asymmetric crypto on the handshake.** During the handshake the server proves its identity with public-key maths (*asymmetric* crypto), which is far slower than the symmetric kind. An RSA-2048 signature is ~1 ms of CPU. At 10,000 new connections/s that is 10 cores doing nothing but handshakes. ECDSA is roughly 10× cheaper — a genuinely free win.
+- **Certificate validation and OCSP.** OCSP is how a client checks with the certificate's issuer that the certificate hasn't been revoked. If the client stops to ask, that's an entire extra network round trip to a third party. *OCSP stapling* removes it: the server fetches a recent signed "still valid" answer itself and attaches it to the handshake.
 
 ## Timeouts, retries, and how they cause outages
 
@@ -187,9 +189,9 @@ Every network call needs a deadline, because the failure mode without one is unb
 
 What actually works:
 
-- **Exponential backoff with full jitter.** Without jitter, retries synchronise into waves. `sleep = random(0, min(cap, base × 2^attempt))`.
+- **Exponential backoff with full jitter.** Wait longer after each failed attempt (*exponential backoff*), and make each wait a random amount (*jitter*). Without the randomness, every client that failed at the same moment also retries at the same moment — 1 s later, then 2 s, then 4 s — hitting the struggling server in synchronised waves. `sleep = random(0, min(cap, base × 2^attempt))`.
 - **Retry budgets.** Cap retries at a small percentage of total requests (say 10%), globally, rather than per-call. When the budget is exhausted, fail fast.
-- **Circuit breakers.** After N consecutive failures, stop calling for a cooldown period. This converts a slow failure into a fast one, which protects the caller's threads.
+- **Circuit breakers.** After N consecutive failures, stop calling for a cooldown period and fail immediately instead. This converts a slow failure into a fast one, so the caller's threads aren't all stuck waiting on calls that were going to fail anyway.
 - **Deadline propagation.** Pass the remaining time budget down the call chain. If a request has 50 ms left, the database call should not be given a 5 second timeout — it should fail immediately.
 - **Retry only idempotent operations**, and only on errors that indicate the work definitely did not happen.
 
@@ -207,7 +209,7 @@ Practical levers, in rough order of effect:
 
 1. **Make fewer calls.** Batch, pipeline, or colocate. Nothing else comes close.
 2. **Compress.** gzip is ~70% off text; brotli slightly better; zstd is faster than both at similar ratios. Never compress already-compressed media.
-3. **Send less.** Field selection, pagination, and delta updates beat compressing a payload you shouldn't have sent.
+3. **Send less.** Returning only the fields asked for, paginating, and sending only what changed (delta updates) beat compressing a payload you shouldn't have sent.
 4. **Move the data closer.** A [CDN](../02-building-blocks/cdn.html) turns a cross-continent transfer into a local one.
 5. **Choose a tighter encoding.** Protobuf/Avro over JSON is typically 30–50% smaller and much faster to parse — worth it on internal high-volume paths, rarely worth the tooling cost on external APIs.
 
@@ -216,11 +218,11 @@ A user in Singapore loads a page from a service in Virginia (RTT ≈ 230 ms). Th
 
 1. What is the floor latency, assuming zero server processing and TLS 1.3?
 2. The three API calls are issued in parallel over HTTP/2 on the existing connection. Does that change your answer? By how much?
-3. You add a CDN edge in Singapore that terminates TLS but still fetches from Virginia. What improves, and what doesn't?
+3. You add a CDN edge in Singapore that terminates TLS (does the TCP and TLS handshakes with the user itself) but still fetches the content from Virginia. What improves, and what doesn't?
 4. Which single change would help most: HTTP/3, a read replica in Singapore, or merging the three API calls into one?
 :::
 
-Reasoning to check yourself against: (1) ~4 RTTs ≈ 920 ms. (2) Parallel calls save two RTTs versus serial, so ~690 ms — multiplexing helps a lot here. (3) TLS termination at the edge removes two setup RTTs on a *short* link and replaces them with a warm pooled connection to origin; the data still crosses the Pacific, so the API calls barely improve. (4) The read replica — it attacks propagation delay, which is the only irreducible term. Merging the calls is second and much cheaper to build.
+Reasoning to check yourself against: (1) ~4 RTTs ≈ 920 ms. (2) Parallel calls save two RTTs versus serial, so ~690 ms — multiplexing helps a lot here. (3) The two setup round trips now happen over the *short* link to Singapore, so they become nearly free. The edge talks to Virginia over a connection it already holds open, so no setup there either. But the actual content still has to come from Virginia, across the Pacific — so the API calls barely improve. (4) The read replica — it attacks propagation delay, which is the only irreducible term. Merging the calls is second and much cheaper to build.
 
 :::paper Sources
 Van Jacobson's *Congestion Avoidance and Control* (1988) is the origin of slow start and congestion avoidance. Ilya Grigorik's *High Performance Browser Networking* (O'Reilly, free online) is the best single treatment of everything on this page.

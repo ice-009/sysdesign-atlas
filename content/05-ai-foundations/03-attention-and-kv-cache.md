@@ -49,7 +49,7 @@ The fix follows from a property of causal attention noted on the previous page: 
                                     total: O(N)
 ```
 
-Cost per token becomes constant. Total generation becomes linear. **This is the single optimisation that makes LLM serving possible at all** — and the bill arrives as memory.
+Cost per token becomes constant. Total generation becomes linear. **This is the single optimisation that makes LLM serving possible at all** — and the price is paid in memory, because every stored K and V vector has to sit in GPU memory for as long as the request is alive.
 
 ## What it costs
 
@@ -81,7 +81,7 @@ Every token of every live request holds a K and a V vector, in every layer.
 
 How many concurrent requests a GPU can serve is set by how much KV cache fits alongside the weights — not by how fast the GPU multiplies. A single 100K-token request consumes as much memory as twenty short ones and should be admitted as though it were twenty requests.
 
-Almost everyone's first instinct on "how do we serve more users" is "add GPUs" or "make the model faster." The actual question is "how do we fit more KV cache," and it has completely different answers: grouped-query attention, quantized cache, paging, offload, eviction. Getting to that question quickly is the whole skill.
+Almost everyone's first instinct on "how do we serve more users" is "add GPUs" or "make the model faster." The actual question is "how do we fit more KV cache," and it has completely different answers: grouped-query attention, quantized cache, paging, offload, eviction — the rest of this page works through them. Getting to that question quickly is the whole skill.
 :::
 
 ## Making it smaller: attention variants
@@ -106,12 +106,12 @@ Attention runs as several parallel copies called **heads**, each learning to loo
 | GQA (8 groups) | 8 | 0.31 MB | Essentially unchanged |
 | MQA | 1 | 0.04 MB | Slight degradation |
 
-**GQA is close to free**, which is why nearly every model released since 2023 uses it. Dropping the cache 8× multiplies concurrency roughly 8× — a bigger throughput win than most hardware upgrades, obtained by changing a hyperparameter.
+**GQA is close to free**, which is why nearly every model released since 2023 uses it. Dropping the cache 8× multiplies concurrency roughly 8× — a bigger throughput win than most hardware upgrades, obtained by changing a hyperparameter (a setting fixed before training — here, the number of K/V heads).
 
 Two further reductions:
 
-- **Quantized KV cache** — store K and V at FP8 or INT8. Halves or quarters the cache with modest quality impact, and it's orthogonal to GQA so the savings multiply.
-- **MLA (multi-head latent attention)** — compress K and V into a shared low-rank latent and reconstruct on use. Trades a little compute for a large memory reduction; used by DeepSeek's models.
+- **Quantized KV cache** — store K and V at FP8 or INT8, i.e. fewer bytes per number. Halves or quarters the cache with modest quality impact. It's independent of GQA — GQA stores fewer heads, quantization stores each value in fewer bytes — so the savings multiply: 8× from GQA and 2× from FP8 gives 16×.
+- **MLA (multi-head latent attention)** — instead of storing full K and V for each token, store one small compressed vector (a "latent") and expand it back into K and V when attention needs them. Trades a little compute for a large memory reduction; used by DeepSeek's models.
 
 ## Prefix sharing: the property that changes chat economics
 
@@ -143,7 +143,7 @@ And within a conversation:
    Every turn after the first is mostly a cache hit.
 ```
 
-**This is the mechanism behind "cached input" pricing tiers**, and it is why time-to-first-token in a long conversation is often *lower* than in a short fresh one. It also creates a routing requirement: send a conversation's next turn to the replica that already holds its prefix, or you throw the hit away. That's [consistent hashing](../02-building-blocks/consistent-hashing.html) on conversation ID, with a load-based escape hatch — developed further in [KV cache management](../06-ai-infrastructure/kv-cache-management.html).
+**This is the mechanism behind "cached input" pricing tiers**, and it is why time-to-first-token in a long conversation is often *lower* than in a short fresh one. It also creates a routing requirement. The cache lives in one server's GPU memory, so the conversation's next turn must go to the replica (copy of the model server) that already holds its prefix — otherwise that replica has to prefill from scratch and the hit is lost. That's [consistent hashing](../02-building-blocks/consistent-hashing.html) on conversation ID, with a load-based escape hatch: if that replica is overloaded, send the turn elsewhere and accept the miss. This is developed further in [KV cache management](../06-ai-infrastructure/kv-cache-management.html).
 
 :::goat The prompt-ordering consequence
 Because only a *prefix* can be shared, **the order of your prompt determines your cache hit rate**.
@@ -170,7 +170,8 @@ The naive allocator reserves `max_context_length` per request up front, because 
      request may generate 50 tokens or 4,000 — unknown at admission
      → reserve for 4,000, typically use 50
      → most reserved memory is wasted
-     → freed blocks of varying sizes fragment the pool
+     → freed blocks of varying sizes fragment the pool:
+       free space ends up in gaps too small to reuse
 
    PAGED (fixed-size blocks, like OS virtual memory)
      allocate in blocks of e.g. 16 tokens
@@ -180,10 +181,16 @@ The naive allocator reserves `max_context_length` per request up front, because 
      → identical prefixes SHARE physical blocks, copy-on-write
 ```
 
-This is virtual memory, applied to attention state, and the analogy is exact: a block table is a page table, prefix sharing is shared read-only pages, and a fork-on-write when two sequences diverge is copy-on-write. Reported utilisation improvements from PagedAttention were in the range of 2–4× more concurrent requests on the same hardware.
+This is the operating system's virtual memory, applied to attention state, and the analogy is exact:
+
+- The **block table** is a page table — a map from "my tokens 0–15, 16–31, …" to wherever those blocks physically sit.
+- **Prefix sharing** is shared read-only pages — many requests point at the same physical block.
+- When two sequences sharing a block start to differ, the one that changes gets its own copy of that block first. That is **copy-on-write**.
+
+Reported utilisation improvements from PagedAttention were in the range of 2–4× more concurrent requests on the same hardware.
 
 :::trap "The KV cache is a cache, so I can just evict under pressure"
-It is a cache in the sense of storing recomputable data, and not in any of the ways that make caches easy.
+It is a cache in the sense of storing recomputable data, and not in any of the ways that make caches easy. In a normal cache, an evicted entry just means one slower lookup later. Here, eviction hits a request that is still running:
 
 - Evicting an **active** request's cache doesn't free you from the work — you must recompute it before the next token, which means a full prefill mid-generation and a visible stall.
 - Eviction granularity matters: dropping the *middle* of a sequence is not possible without changing the model's output, because attention needs all of it.
@@ -223,7 +230,7 @@ Q: What sets how many requests a GPU can serve concurrently?
 A: How much KV cache fits beside the weights — you schedule memory, not compute. A 100K-token request should be admitted as though it were twenty short ones.
 
 Q: What do GQA, MQA, quantized cache and MLA do?
-A: GQA shares K/V across query-head groups (~8× smaller, near-free); MQA uses one K/V head (64×, slight loss); FP8/INT8 cache halves or quarters it; MLA compresses K and V into a low-rank latent.
+A: GQA shares K/V across query-head groups (~8× smaller, near-free); MQA uses one K/V head (64×, slight loss); FP8/INT8 cache halves or quarters it; MLA stores a small compressed vector per token and expands it into K and V on use.
 
 Q: Why can identical prefixes share cache blocks exactly?
 A: Causal attention makes a position's K and V independent of anything after it, so identical prefixes produce bit-identical values — 1,000 users with one system prompt need one copy.

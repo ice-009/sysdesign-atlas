@@ -28,7 +28,7 @@ Two benefits, and candidates usually name only the first:
 
 Two mechanisms, and knowing the difference is a good depth signal:
 
-**DNS-based.** When a browser looks up `cdn.example.com`, it gets a different answer depending on where the question came from. Simple, works everywhere. The weakness: it sees the location of the user's *DNS resolver*, not the user — someone using a public resolver can be pointed at the wrong continent — and switching away from a broken PoP is slowed by how long clients cache the old answer.
+**DNS-based.** When a browser looks up `cdn.example.com`, it gets a different answer depending on where the question came from. Simple, works everywhere. It has two weaknesses. First, it sees the location of the user's *DNS resolver* — the server that looks up names on the user's behalf, such as their ISP's or a public one like 8.8.8.8 — not the user. Someone using a far-away public resolver can be pointed at the wrong continent. Second, switching away from a broken PoP is slow, because clients keep using the old answer until their cached copy expires.
 
 **Anycast.** The same IP address is announced from every PoP, and the internet's own routing carries each user's packets to the nearest one. Removing a failed PoP is just withdrawing that announcement — fast, with no DNS caching to wait out. Downside: route changes can move a client mid-connection, which matters for long-lived TCP.
 
@@ -56,7 +56,7 @@ Most systems are pull with selective pre-warming for known events.
 The cache key determines what counts as "the same" object. By default it's the URL, but you often need more:
 
 - **Query strings** — `?utm_source=…` shouldn't create a separate cached copy. Strip or allow-list parameters, or you fragment your cache and destroy the hit rate.
-- **Vary headers** — `Vary: Accept-Encoding` gives separate gzip/brotli copies (correct). `Vary: User-Agent` gives you thousands of copies and effectively no caching (almost always a mistake).
+- **Vary headers** — a `Vary` response header tells caches "the response depends on this request header, so store a separate copy for each value of it". `Vary: Accept-Encoding` gives separate gzip/brotli copies (correct — clients that can't decode brotli need the gzip one). `Vary: User-Agent` gives you thousands of copies, one per browser version string, and effectively no caching (almost always a mistake).
 - **Cookies** — if the cache key includes cookies, every user gets their own copy. Strip cookies for static assets.
 - **Device class / geo** — deliberate segmentation, e.g. mobile vs desktop variants.
 
@@ -78,7 +78,7 @@ The hard part, as always. Options in increasing order of preference:
    /static/app.a3f9c2b1.js     Cache-Control: max-age=31536000, immutable
 ```
 
-Because the URL changes when the content changes, you never invalidate anything — you just reference a new URL. Old versions age out naturally. This lets you cache forever, which maximizes hit rate and eliminates revalidation traffic entirely.
+Because the URL changes when the content changes, you never invalidate anything — you just reference a new URL. Old versions age out naturally. This lets you cache forever, which maximizes hit rate and eliminates revalidation traffic entirely — browsers and edges never need to ask the origin "has this file changed?", because a given URL's content never does.
 
 **4. Stale-while-revalidate.** `Cache-Control: max-age=60, stale-while-revalidate=600` — serve the cached copy instantly after expiry while refreshing in the background. Users never wait for a revalidation. Excellent for content that should be fresh-ish but must always be fast.
 
@@ -111,7 +111,7 @@ Why this design wins: segments are static files (perfectly cacheable), quality a
 Modern CDNs run code at the PoP (Cloudflare Workers, Lambda@Edge, Fastly Compute). Useful for:
 
 - **Auth and token validation** at the edge — reject unauthorized requests before they cross an ocean.
-- **A/B routing and personalization** without breaking cacheability of the underlying content.
+- **A/B routing and personalization** without breaking cacheability. For example, edge code decides which experiment group a user is in and rewrites the request to `/home-v2`. Both `/home-v1` and `/home-v2` remain shared, cacheable pages; only the choice between them is per-user.
 - **Header rewriting, redirects, bot filtering.**
 - **Assembling a page** from cached fragments plus one small dynamic call.
 
@@ -122,7 +122,7 @@ The pattern worth naming: cache the expensive, shared 95% at the edge and fetch 
 The CDN is your first line of defense, and this is worth a sentence in any design:
 
 - **DDoS absorption** — a distributed edge with terabits of capacity absorbs volumetric attacks your origin never could. This is a primary reason to use a CDN even if you don't need the caching.
-- **WAF** — filter injection and known-bad patterns before they reach you.
+- **WAF** (web application firewall) — inspects requests and blocks attacks such as SQL injection and other known-bad patterns before they reach you.
 - **TLS termination** and modern cipher support without touching your origin.
 - **Origin shielding** — lock the origin to accept traffic only from the CDN, so attackers can't bypass it by hitting your IP directly.
 - **Signed URLs** — time-limited, per-user access to otherwise-cacheable private content.
@@ -131,7 +131,7 @@ The CDN is your first line of defense, and this is worth a sentence in any desig
 
 For any design serving images, video, or static assets, propose the CDN early and **quantify it**:
 
-> "Peak egress is ~150 GB/s. That's not something we serve from origin — it has to be CDN. At a 95% hit rate the origin sees ~7.5 GB/s, which is a manageable fleet. That makes CDN hit rate a primary metric for us, so I'd version asset URLs for immutable caching and normalize cache keys to avoid fragmentation."
+> "Peak egress (data sent out to users) is ~150 GB/s. That's not something we serve from origin — it has to be CDN. At a 95% hit rate the origin sees ~7.5 GB/s, which is a manageable fleet. That makes CDN hit rate a primary metric for us, so I'd version asset URLs for immutable caching and normalize cache keys to avoid fragmentation."
 
 That's the CDN treated as an architectural decision with a number attached, rather than a box drawn out of habit.
 

@@ -32,7 +32,7 @@ It looks like an algorithms question and isn't. Interviewers use it because a go
 - Scales to the full request volume of the platform.
 
 **Clarifying questions:**
-- Is this an edge service, a library, or a sidecar?
+- Is this an edge service, a library linked into each app, or a sidecar (a small helper process running next to each service instance)?
 - How exact must limits be? ("about 1000/min" vs "never more than 1000")
 - What should happen if the rate-limit store is unavailable?
 - Do limits need to be global across regions?
@@ -59,7 +59,9 @@ Assume **1M QPS** across the platform, 10M active clients, and 3 rules evaluated
 
 Covered fully in [Rate Limiting](../02-building-blocks/rate-limiting.html). For this design:
 
-**Token bucket**, because real traffic is bursty. A user opening a page fires a dozen requests at once — legitimate behaviour that a fixed window would reject while *still* permitting a 2× boundary burst from an attacker. Token bucket separates burst capacity from sustained rate, which is the distinction that matters.
+**Token bucket**, because real traffic is bursty. A user opening a page fires a dozen requests at once — legitimate behaviour that a fixed window would reject. Yet a fixed window *still* lets an attacker through at double the rate: with "100 per minute", they send 100 in the last second of one minute and 100 more in the first second of the next — 200 in two seconds (the 2× boundary burst).
+
+Token bucket has two separate knobs: the bucket's **capacity** (how big a burst you allow at once, say 20) and its **refill rate** (the long-run average you allow, say 100 per minute). That separation of burst size from sustained rate is the distinction that matters.
 
 Only two values are stored, and refill is computed lazily on access:
 
@@ -130,7 +132,7 @@ Redis handles one command at a time per shard, and it will run a whole script as
 
 ### The latency problem
 
-Even at 0.5 ms, a synchronous Redis call on every request is significant when your p50 API latency is 20 ms — and it makes Redis a hard dependency of every request.
+Even at 0.5 ms, a synchronous Redis call on every request is significant when your p50 API latency (the median: half of requests are faster than this) is 20 ms — and it makes Redis a hard dependency of every request.
 
 **Two-tier counting** solves it:
 
@@ -161,7 +163,10 @@ Use [consistent hashing](../02-building-blocks/consistent-hashing.html) so addin
 
 ### Hot keys
 
-A single very high-volume client (a large enterprise tenant, or an attacker) concentrates on one shard. Mitigations: shard that client's counter into `key:0`…`key:9` with the quota split across them, and rely on the local-batch tier which already absorbs most of the traffic for exactly the clients who send the most.
+A single very high-volume client (a large enterprise tenant, or an attacker) concentrates on one shard. Mitigations:
+
+- **Split that client's counter** into ten keys, `key:0`…`key:9`, that land on different shards, each holding a tenth of the quota. A client allowed 10,000 requests a minute becomes ten counters of 1,000, so no single shard takes all of its traffic.
+- **Lean on the local-batch tier**, which already absorbs most of the traffic for exactly the clients who send the most — a heavy client drains its local batch fast, but still only touches Redis once per batch.
 
 ## 6. Failure modes
 
@@ -186,13 +191,13 @@ A single very high-volume client (a large enterprise tenant, or an attacker) con
 | Failure | Handling |
 |---|---|
 | One Redis shard down | Only keys on that shard degrade to local-only. Blast radius 1/N. |
-| Config service down | Gateways use their cached rules. Config must never be a hot-path dependency. |
-| Clock skew across gateways | Token refill uses *elapsed* time from a monotonic clock, not absolute timestamps — so skew doesn't matter. Worth saying; it's a real trap. |
+| Config service down | Gateways use their cached rules. Never make a request wait on the config service — it should only push rule updates in the background. |
+| Clock skew across gateways | Token refill uses *elapsed* time from a monotonic clock (one that only ever counts forward and is never adjusted to match other machines), not absolute timestamps — so gateways disagreeing about the time of day doesn't matter. Worth saying; it's a real trap. |
 | Gateway restart | Loses local tokens. Slight under-serving; self-corrects. Preferable to over-serving. |
 
 ## 7. Details that show experience
 
-- **Don't count rejected requests** toward the limit, or a client that trips it can never recover within the window.
+- **Don't count rejected requests** toward the limit. Otherwise a client that hits the limit and keeps retrying keeps using up its own allowance with requests that were refused anyway — so it can never get back under the limit within the window.
 - **Jitter `Retry-After`**, or every throttled client retries in the same instant.
 - **Ship in log-only mode first.** You will discover your "obviously safe" limit would have broken a major customer. This is the single most practically valuable thing to say.
 - **Allow-list internal traffic** — health checks shouldn't consume quota.
@@ -227,7 +232,7 @@ Q: How should you shard the counters?
 A: By the rate-limit key with consistent hashing, so no cross-shard coordination is needed. Counters are ephemeral, so losing some during a rebalance only gives a few clients a fresh allowance.
 
 Q: What should happen when Redis is down?
-A: Refuse the binary: degrade to local-only limiting at global limit ÷ gateway count. Pure fail-open suits abuse protection; fail-closed suits hard quotas.
+A: Don't just pick "allow all" or "reject all": degrade to local-only limiting at global limit ÷ gateway count. Pure fail-open suits abuse protection; fail-closed suits hard quotas.
 
 Q: Name three details that show experience.
 A: Don't count rejected requests, jitter Retry-After, ship in log-only mode first, allow-list health checks, alert on near-limit clients, use monotonic elapsed time so clock skew can't matter.

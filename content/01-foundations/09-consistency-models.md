@@ -35,9 +35,11 @@ Most discussions use only two words, "strong" and "eventual" — and the entire 
 
 ## Linearizability (strong consistency)
 
-**The contract:** the system behaves as if there is exactly one copy of the data, and every operation takes effect atomically at some instant between its invocation and its response. Once a write completes, *every* subsequent read — from any client — sees it or something newer.
+**The contract:** the system behaves as if there is exactly one copy of the data, and every operation takes effect atomically at some instant between its invocation and its response. In plainer terms: each operation appears to happen at one single instant, somewhere between when you sent it and when you got the reply. Once a write completes, *every* subsequent read — from any client — sees it or something newer.
 
-That "real-time" clause is what makes it strong and expensive. It links the ordering to wall-clock reality, not just to some internally consistent story.
+That last rule is the "real-time" clause, and it is what makes linearizability strong and expensive. If Alice's write finished at 12:00:01 and Bob starts a read at 12:00:02, Bob must see Alice's write — even if Bob is on another continent and has never heard of Alice. The order has to match the wall clock, not just be some story the replicas agree on.
+
+In the diagram below, each bar is one operation, stretching from when it was sent to when it returned.
 
 ```diagram
   LINEARIZABLE                        NOT LINEARIZABLE
@@ -57,7 +59,7 @@ That "real-time" clause is what makes it strong and expensive. It links the orde
 
 ## Sequential consistency
 
-All operations appear in *some* single total order that respects each individual client's program order — but that order need not match real time. If Alice writes and then Bob (having never talked to Alice) reads, Bob may legally see the old value.
+Everyone sees all operations in *the same* single order, and each client's own operations stay in the order that client issued them — but that shared order need not match real time. If Alice writes and then Bob (having never talked to Alice) reads, Bob may legally see the old value.
 
 Weaker than linearizability, rarely offered as an explicit database guarantee, but useful vocabulary: it's the difference between "there's one agreed history" and "that history matches the clock on the wall."
 
@@ -89,11 +91,11 @@ The usual instinct is to jump between "strong" and "eventual" and ignore everyth
 
 ## Session guarantees — the practical workhorses
 
-These are per-client promises. They're cheap, they're composable, and they solve the overwhelming majority of user-visible consistency bugs.
+These are per-client promises: each one is about what *one* user sees, not what everyone sees. They're cheap, you can combine several of them, and they solve the overwhelming majority of user-visible consistency bugs.
 
 **Read-your-writes.** A client always sees its own writes. Without it: you edit your profile, the read hits a lagging replica, your change appears to vanish, you edit again — and now you have a duplicate or an angry user.
 
-*Implementations:* route a user's reads to the primary for N seconds after a write; pin the session to one replica; or have the client carry the write's version token and require the replica to have caught up to it.
+*Implementations:* route a user's reads to the primary for N seconds after a write; pin the session to one replica; or use a version token — the write returns a version number, the client sends it along with its next read, and a replica only answers once it has caught up to at least that version.
 
 **Monotonic reads.** Time never goes backwards for one client. Without it: refresh shows 51 comments, refresh again shows 49 (you hit a more-lagged replica), refresh again shows 51.
 
@@ -101,7 +103,7 @@ These are per-client promises. They're cheap, they're composable, and they solve
 
 **Monotonic writes.** A client's own writes apply in the order issued. Without it, "create doc" and "rename doc" can land out of order and the rename fails.
 
-**Writes-follow-reads.** If you read a value and then write, your write is ordered after the value you read — the mechanism behind sensible reply threading.
+**Writes-follow-reads.** If you read a value and then write, your write is ordered after the value you read — the mechanism behind sensible reply threading. You read Alice's post and reply to it; every replica places your reply after her post, never before it.
 
 :::tip The 90% fix
 When a design has replication lag and a user-visible correctness problem, the answer is usually **not** "make it strongly consistent." It's usually **read-your-writes for that one flow.** Costs one routing rule, preserves replica scaling for everything else. Reaching for this before reaching for linearizability is usually the correct instinct, and much cheaper.
@@ -111,7 +113,7 @@ When a design has replication lag and a user-visible correctness problem, the an
 
 **The contract:** if writes stop, all replicas eventually converge. That's the whole promise — no bound on "eventually," no guarantee about what you see in the meantime.
 
-It's the weakest useful model, and it's genuinely fine for a lot of data: view counts, recommendation feeds, search indexes, denormalized aggregates, DNS.
+It's the weakest useful model, and it's genuinely fine for a lot of data: view counts, recommendation feeds, search indexes, denormalized aggregates (precomputed totals like "comments on this post"), DNS.
 
 Its two failure modes to be ready for:
 
@@ -120,12 +122,12 @@ Its two failure modes to be ready for:
 
 ## Isolation is a different axis
 
-A frequent confusion worth pre-empting: **consistency models describe replication; isolation levels describe concurrent transactions.** They're orthogonal.
+A frequent confusion worth pre-empting: **consistency models describe replication; isolation levels describe concurrent transactions.** They're independent of each other — a system can be strong on one and weak on the other.
 
 - *Consistency:* "I have five copies of this data — what can a reader see?"
 - *Isolation:* "Two transactions are interleaving — what anomalies are possible?"
 
-Serializable isolation on a single node says nothing about replica freshness. Linearizability on a key-value store says nothing about multi-key transactions. **Strict serializability** is the combination of both, and it's the strongest (and most expensive) guarantee on offer — Spanner's headline feature. See [Transactions & Isolation](../04-data/transactions-isolation.html).
+Serializable isolation (transactions behave as if they ran one at a time) on a single node says nothing about replica freshness. Linearizability on a key-value store says nothing about multi-key transactions. **Strict serializability** is the combination of both, and it's the strongest (and most expensive) guarantee on offer — Spanner's headline feature. See [Transactions & Isolation](../04-data/transactions-isolation.html).
 
 ## Choosing, concretely
 

@@ -39,18 +39,20 @@ It holds for **any** stable system, regardless of arrival distribution, service
 time distribution, or scheduling policy. No assumptions required.
 :::
 
-That generality is what makes it useful. Three quantities, and knowing any two gives you the third.
+*Stable* means that over the long run requests finish as fast as they arrive — the queue isn't growing forever. That generality is what makes it useful. Three quantities, and knowing any two gives you the third.
 
 **Worked examples:**
 
-- A service handles 2,000 req/s with an average latency of 50 ms. Concurrency is `2000 × 0.05 = 100` requests in flight. If your thread pool has 80 threads, you are already the bottleneck.
-- You want 10,000 req/s and each request takes 200 ms because it waits on a slow downstream. You need `10000 × 0.2 = 2000` concurrent operations in flight. With one OS thread per request that's 2,000 threads — which is why this workload wants an event loop or async runtime, not threads. See [concurrency and the OS](concurrency-and-the-os.html).
+- A service handles 2,000 req/s with an average latency of 50 ms. Concurrency is `2000 × 0.05 = 100` requests in flight. If your thread pool has 80 threads, the pool itself is already the bottleneck: at any moment about 20 requests have no thread to run on and must wait.
+- You want 10,000 req/s and each request takes 200 ms because it waits on a slow downstream service (one your service calls). You need `10000 × 0.2 = 2000` concurrent operations in flight. With one OS thread per request that's 2,000 threads, each mostly sitting idle while it waits. That is why this workload wants an event loop or async runtime — a design where a handful of threads juggle thousands of waiting requests — not one thread each. See [concurrency and the OS](concurrency-and-the-os.html).
 - A queue holds 50,000 messages and consumers drain 5,000/s. Messages wait `50000 / 5000 = 10` seconds. If you've promised customers 2 seconds (an SLA — a service level agreement, the response time you're contractually on the hook for), you need 5× the consumers, and Little's Law told you that in one line.
 
 :::goat Use it backwards
 Little's Law is most powerful read in reverse. **Latency is not a property you tune; it is a consequence of concurrency divided by throughput.**
 
-If you want lower latency and throughput is fixed by demand, the only lever is reducing how many things are in the system at once — smaller queues, tighter admission control, less work in flight. That reframing is the whole intellectual basis of [backpressure](../03-distributed/backpressure.html), and it explains why *removing* buffering often makes a system faster.
+Rearrange it: W = L ÷ λ. If you want lower latency and throughput is fixed by demand (you can't choose how many requests arrive), the only lever left is L — how many things are in the system at once. You shrink it with smaller queues, *admission control* (refusing new requests once too many are already inside), and less work in flight.
+
+That reframing is the whole intellectual basis of [backpressure](../03-distributed/backpressure.html). It also explains why *removing* buffering often makes a system faster: a smaller buffer means fewer requests waiting ahead of each new one, and the overflow gets a quick "try later" instead of a long wait.
 :::
 
 ## The utilization curve
@@ -101,7 +103,7 @@ Put numbers in it. Take a service where one request takes 10 ms of actual work:
 }
 ```
 
-**The last 10% of capacity costs more than the first 90%.** Going from 10% to 80% utilization added 39 ms. Going from 80% to 95% added 150 ms. Same 15 percentage points of capacity, four times the damage.
+**The last 10% of capacity costs more than the first 90%.** Going from 10% to 80% utilization — 70 percentage points of extra load — added 39 ms. Going from 80% to 95% — just 15 more points — added 150 ms, nearly four times as much.
 
 :::goat Why the incident looked mysterious
 Return to the opening example. At 700 req/s against a 1,000 req/s ceiling, ρ = 0.70 and the multiplier is 3.3. At 840 req/s, ρ = 0.84 and the multiplier is 6.25.
@@ -113,7 +115,7 @@ Saying this out loud — "we were at 70% and moved to 84%, which nearly doubles 
 
 ## Variability makes it worse
 
-M/M/1 assumes exponentially distributed service times. Real workloads are far more variable than that: a request that hits cache takes 2 ms, one that misses and does three database queries takes 200 ms.
+M/M/1 assumes exponentially distributed service times — a specific, moderate amount of randomness, where most requests are quick and longer ones get steadily rarer. Real workloads are far more variable than that: a request that hits cache takes 2 ms, one that misses and does three database queries takes 200 ms.
 
 **Variability** here means how much request times differ from each other, not how long they are on average. A service where every request takes exactly 50 ms has no variability; one where they range from 2 ms to 2 seconds has a lot — even if both average the same.
 
@@ -139,9 +141,9 @@ utilization — **without adding a single machine.**
 This is why the following all work, and why they work better than they seem they should:
 
 - **Separating fast and slow requests into different pools.** Mixing a 2 ms request behind a 2 second one inflates `c²ₛ` enormously. Split them and both get faster.
-- **Timeouts.** They truncate the tail of the service-time distribution, which reduces variance, which reduces queueing for everyone else.
-- **Caching.** Beyond making the cached request fast, it removes the *slow* cases from the distribution.
-- **Bounded batch sizes.** One giant batch is a variance bomb.
+- **Timeouts.** A timeout cuts off the very slowest requests, so no request can hold a server for, say, 30 seconds. Service times become more even, and everyone queued behind waits less.
+- **Caching.** Beyond making the cached request fast, it removes the *slow* cases from the mix.
+- **Bounded batch sizes.** One giant batch is a single job that takes far longer than everything else, and every request queued behind it waits for all of it. Capping batch size keeps job lengths even.
 
 :::trap "We're only at 60% CPU, we have plenty of headroom"
 Average utilization over a minute hides everything that matters. Traffic arrives in bursts; a service averaging 60% over a minute may be at 95% for the 200 ms bursts that actually generate your p99.
@@ -168,12 +170,12 @@ Now compare one server that is twice as fast (M/M/1) against two servers of the 
      request no longer blocks everything behind it.
 ```
 
-This is the mathematical justification for horizontal scaling beyond just cost, and — importantly — for **a single shared queue rather than per-server queues**. Round-robin load balancing assigns work to a server that may already be busy while another sits idle. That is why *least-connections* or *least-outstanding-requests* balancing measurably beats round robin at high utilization. See [load balancing](../02-building-blocks/load-balancing.html).
+This is the mathematical justification for horizontal scaling beyond just cost, and — importantly — for **a single shared queue rather than per-server queues**. Round-robin load balancing assigns work to a server that may already be busy while another sits idle. That is why *least-connections* or *least-outstanding-requests* balancing — send each new request to whichever server has the fewest requests currently in progress — measurably beats round robin at high utilization. It gets close to the behaviour of one shared queue. See [load balancing](../02-building-blocks/load-balancing.html).
 
 :::goat The one-queue insight
 Supermarket checkouts versus airport security. Supermarkets give each till its own queue; airports use one snake feeding many desks. The snake is strictly better — you can never be stuck behind one slow transaction while a desk is free.
 
-Per-server queues are supermarket checkouts. A shared queue with work-stealing is the airport snake. Most load balancer misconfigurations are a supermarket.
+Per-server queues are supermarket checkouts. A shared queue — or *work-stealing*, where an idle server takes waiting work from a busy one — is the airport snake. Most badly configured load balancers behave like the supermarket.
 :::
 
 ## Why queues do not fix overload
@@ -188,7 +190,8 @@ The intuition "add a buffer to absorb the spike" is right only if the spike is t
      t = 60s   queue = 12,000  wait = 12 s
      t = 300s  queue = 60,000  wait = 60 s
 
-   The queue never recovers while λ > μ. It just converts
+   The queue never recovers while λ > μ (arrivals outpace service).
+   It just converts
    "some requests fail" into "all requests are late."
 ```
 
@@ -201,7 +204,7 @@ Your load generator sends a request, waits for the response, then sends the next
 
 The result is a latency histogram that looks great while the system is visibly broken. Real users don't pause when your server is slow; they pile up.
 
-Fix it by measuring latency from the time a request *should* have been sent under the intended rate, not from when it actually was. Tools that do this correctly: `wrk2`, `hdrhistogram`-based harnesses. Tools that get it wrong by default: most of them.
+Fix it by measuring latency from the time a request *should* have been sent under the intended rate, not from when it actually was. Example: the plan is one request every 10 ms, and the server freezes for 2 seconds. A request scheduled for 0.5 s into the freeze really waited 1.5 s — a correct tool records 1.5 s for it, where a naive one never sends it at all. Tools that do this correctly: `wrk2`, `hdrhistogram`-based harnesses. Tools that get it wrong by default: most of them.
 :::
 
 ## Applying it
@@ -218,7 +221,7 @@ Answers worth checking your reasoning against: (1) `200 / 0.1 = 2,000 req/s`. (2
 :::paper Sources
 Little's original proof is *A Proof for the Queuing Formula L = λW* (Little, 1961). Kingman's *The Single Server Queue in Heavy Traffic* (1961) gives the variability result.
 
-For the practical treatment: Neil Gunther's *Guerrilla Capacity Planning* covers the Universal Scalability Law, which extends this with contention and coherency terms; Gil Tene's talk *How NOT to Measure Latency* is the definitive treatment of coordinated omission.
+For the practical treatment: Neil Gunther's *Guerrilla Capacity Planning* covers the Universal Scalability Law, which extends this with contention and coherency terms (the cost of waiting on shared locks, and of machines keeping each other in sync); Gil Tene's talk *How NOT to Measure Latency* is the definitive treatment of coordinated omission.
 :::
 
 ## Check yourself

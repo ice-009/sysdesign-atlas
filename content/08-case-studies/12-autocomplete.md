@@ -35,7 +35,7 @@ The latency budget is brutal and it fires on **every keystroke**, so QPS is enor
 
 ## 2. Estimation
 
-**500M DAU**, 10 searches/day, ~20 characters typed per search (with debouncing, ~5 requests per search).
+**500M DAU**, 10 searches/day, ~20 characters typed per search. With debouncing — the client waits until the user pauses typing for a moment before sending a request — that's ~5 requests per search.
 
 ```diagram
    Requests: 500M × 10 × 5 / 10⁵ = 250,000 QPS avg
@@ -94,7 +94,7 @@ That's the easy half. The hard half: having found the `ca` node, the *most popul
 
 Now a lookup is O(prefix length) with no subtree traversal — effectively constant time for realistic prefixes.
 
-**Memory:** 10M queries averaging 20 characters, with top-10 lists at each node. Prefix sharing keeps node count well below character count; with the lists dominating, expect roughly tens of GB. That fits across a modest fleet, and it's worth noting that **the top-k lists cost far more than the trie structure itself** — an argument for storing top-k only at nodes shallow enough to be typed.
+**Memory:** 10M queries averaging 20 characters, with top-10 lists at each node. Prefix sharing keeps node count well below character count; with the lists dominating, expect roughly tens of GB. That fits across a modest fleet, and it's worth noting that **the top-k lists cost far more than the trie structure itself** — an argument for storing top-k lists only on the shorter prefixes people actually type before picking a suggestion, and skipping them on deep nodes nobody reaches.
 
 ### The simpler alternative — say this too
 
@@ -144,7 +144,7 @@ Choosing the simpler structure *for stated reasons* scores better than reciting 
 **Atomic publishing matters.** Never mutate the live structure in place. Build version N+1 alongside N, verify it, then flip a pointer. This gives zero-downtime updates and instant rollback if the new version is bad — the same alias-swap pattern used for [search index](../02-building-blocks/search.html) rebuilds.
 
 **Ranking is more than raw frequency:**
-- **Recency weighting** — a query popular last week matters more than one popular last year. Exponential time decay.
+- **Recency weighting** — a query popular last week matters more than one popular last year. Use exponential time decay: each search's weight shrinks by a fixed fraction as it ages — say, halving every week — so old popularity fades steadily instead of counting forever.
 - **Trending detection** — a sharp rise in rate matters more than absolute volume. A breaking news term should surface fast despite a small total count.
 - **Click-through rate** — suggestions shown but never clicked should be demoted. This closes the loop between what you suggest and what's actually useful.
 - **Minimum frequency threshold** — a query typed by one person must never become a suggestion. This is a **privacy requirement**, not an optimization: rare queries can contain personal information, and surfacing them leaks it. Raising this unprompted is a strong signal.
@@ -182,7 +182,7 @@ Users type "recieve". Exact prefix matching returns nothing, which feels broken.
 Options, cheapest first:
 - **Precompute common misspellings** into the map, pointing at the correct query. Cheap, covers the long tail of frequent errors, no runtime cost. **Usually the right answer.**
 - **Edit-distance search** over the trie (fuzzy matching with a bounded distance). Correct and much more expensive — it breaks the O(1) read path.
-- **Edge n-grams** in a [search engine](../02-building-blocks/search.html), which handles fuzziness natively at the cost of running that system.
+- **Edge n-grams** in a [search engine](../02-building-blocks/search.html) — indexing every word under each of its beginnings ("r", "re", "rec", "reci"…) — where the engine also handles fuzziness natively, at the cost of running that system.
 
 Since the read path must stay trivial, precomputation wins again.
 

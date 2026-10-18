@@ -54,6 +54,8 @@ It's a compact test of [leader election](../03-distributed/leader-election.html)
      × 200 B = 29 GB/day → needs retention policy
 ```
 
+(**Little's Law** says the number of things in a system at once, L, equals how fast they arrive, λ, times how long each one stays, W. 1,700 jobs start every second and each runs for 30 seconds, so about 51,000 are running at any moment.)
+
 **What this decided:** the scheduled-job set is small (10 GB), so the challenge is *timing precision and reliability*, not data volume. Execution history is the part that grows, so it needs a TTL and probably a separate store.
 
 ## 3. The naive design and why it breaks
@@ -120,7 +122,7 @@ Scanning "all jobs where `run_at <= now()`" doesn't scale. Bucket by time instea
 
 Now the scan touches a tiny set — the jobs due in the current minute — regardless of whether 10M jobs exist in total. Adding a job is one `ZADD` into the right bucket.
 
-**For jobs scheduled far ahead**, keep them in the database and have a background process hydrate the next few hours of buckets into Redis. You never need more than a short horizon in memory.
+**For jobs scheduled far ahead**, keep them in the database and have a background process hydrate the next few hours of buckets into Redis — that is, copy the jobs due soon from the database into their minute buckets ahead of time. You never need more than a short horizon in memory.
 
 **Recurring jobs:** store the cron expression; when an occurrence completes, compute the *next* occurrence and insert it. Don't pre-materialize a year of runs — compute lazily, one ahead.
 
@@ -174,7 +176,7 @@ One scheduler is simplest (it guarantees a job is enqueued exactly once) and is 
 
 **Handling the gap:** during failover, some seconds pass with nobody scheduling. On taking over, the new leader scans backwards over the recent window and enqueues anything missed. Jobs run slightly late rather than not at all — and since workers dedupe on `run_id`, re-enqueueing a job that was already dispatched is harmless.
 
-**Partitioned scheduling** is the better answer at scale: shard jobs by hash, and elect a leader per shard. Now scheduling throughput scales with shard count, and a failure affects 1/N of jobs rather than all of them. Same [partitioned ownership](../03-distributed/leader-election.html) pattern that beats global leadership generally.
+**Partitioned scheduling** is the better answer at scale: split jobs into shards by a hash of their ID, and elect a separate leader for each shard, so each scheduler instance is responsible only for its own slice of jobs. Now scheduling throughput scales with shard count, and a failure affects 1/N of jobs rather than all of them. Same [partitioned ownership](../03-distributed/leader-election.html) pattern that beats global leadership generally.
 
 ## 8. Retries, dependencies, and priorities
 

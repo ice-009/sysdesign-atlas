@@ -54,7 +54,7 @@ Cover the right column and say them out loud.
 > Where it lands (usually a new strategy) · what does *not* change · and if it is invasive, exactly which two classes it touches and why.
 
 **"How would you test this?"**
-> Constructor injection means unit tests with in-memory fakes and a clock you control. Policy classes tested on their own. One threading test with N threads released together, asserting exactly one success — run thousands of times, because races are probabilistic.
+> Because dependencies are passed in through the constructor, tests can pass in-memory fakes and a clock you control. Policy classes tested on their own. One threading test with N threads released together, asserting exactly one success — run thousands of times, because races are probabilistic.
 
 **"What breaks at ten times the traffic?"**
 > Name one specific component, the limit it hits, and the fix. Cache memory → more nodes. One database taking all writes → split by key. Slow fan-out → move it onto a queue.
@@ -76,9 +76,9 @@ Cover the right column and say them out loud.
 
 ## Things that quietly cost points
 
-- `double` for money. Use whole paise in a `long`.
-- A subclass per enum value (`Car`, `Bike`, `Truck` differing only by size).
-- Getters and setters on everything, with the rules living outside the class.
+- `double` for money — it can't store 0.10 exactly, so totals drift by fractions of a paisa. Use whole paise in a `long`.
+- A subclass per enum value (`Car`, `Bike`, `Truck` differing only by size). If only the data differs, one class with a type field will do.
+- Getters and setters on everything, with the rules living outside the class — so any caller can put the object into an invalid state.
 - An interface with one implementation and no second one coming.
 - `synchronized` on every method as the threading answer.
 - Scanning a list where a map or a sorted set was obvious.

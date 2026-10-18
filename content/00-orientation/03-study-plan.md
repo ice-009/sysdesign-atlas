@@ -32,7 +32,7 @@ All four assume the habits from [How to Study Systems](how-to-study.html) — pa
 
 The intended path. Depth-first, in prerequisite order, interleaving application with theory so nothing sits unused long enough to decay.
 
-**Phase 1 — Foundations (3–4 weeks).** The whole Foundations track in order. Do the exercises; they're the point. By the end you should be able to do capacity arithmetic out loud without a calculator, and explain from first principles why a service at 85% utilization has terrible tail latency.
+**Phase 1 — Foundations (3–4 weeks).** The whole Foundations track in order. Do the exercises; they're the point. By the end you should be able to do capacity arithmetic out loud without a calculator, and explain from first principles why a service that is busy 85% of the time has terrible tail latency — its slowest few percent of requests wait far longer than the typical one.
 
 **Phase 2 — Building Blocks (4–5 weeks).** Twenty-one components. After every three or four, open a [case study](../08-case-studies/url-shortener.html) that uses them and read only as far as the section that applies. Application within 48 hours is what makes them stick.
 
@@ -55,7 +55,7 @@ For someone who needs to be effective on ML or LLM infrastructure and doesn't ha
 **Week 1 — the physics.**
 [Hardware numbers](../01-foundations/hardware-numbers.html) · [Latency & throughput](../01-foundations/latency-throughput.html) · [Queueing theory](../01-foundations/queueing-theory.html) · [Back-of-envelope](../01-foundations/back-of-envelope.html)
 
-Non-negotiable. Inference serving is a memory-bandwidth problem wearing a queueing problem's clothes, and neither makes sense without these.
+Non-negotiable. Serving a model's answers (*inference serving*) looks like a queueing problem — requests arrive, wait, get processed. Underneath, though, its speed is set by how fast the GPU can read its own memory (*memory bandwidth*). Neither half makes sense without these four pages.
 
 **Week 2 — the components you'll reuse.**
 [Caching](../02-building-blocks/caching.html) · [Message queues](../02-building-blocks/message-queues.html) · [Load balancing](../02-building-blocks/load-balancing.html) · [Consistent hashing](../02-building-blocks/consistent-hashing.html) · [Backpressure](../03-distributed/backpressure.html) · [Networking](../01-foundations/networking.html)
@@ -95,7 +95,7 @@ This week is what makes you useful in an incident review.
 
 ## Route D — Interview in three weeks
 
-The least effective use of this material and the right choice under a real deadline. Optimise for coverage of the question space, not understanding.
+The least effective use of this material and the right choice under a real deadline. Optimise for having seen as many of the commonly asked systems as possible, not for deep understanding.
 
 **Week 1 — structure and numbers.**
 Read the [appendix framework](../10-appendix/framework.html) and [cheat sheet](../10-appendix/cheat-sheet.html) first. Then [back-of-envelope](../01-foundations/back-of-envelope.html) and [hardware numbers](../01-foundations/hardware-numbers.html) until the arithmetic is automatic. Then [CAP/PACELC](../01-foundations/cap-pacelc.html) and [consistency models](../01-foundations/consistency-models.html).
@@ -124,7 +124,7 @@ If you have the time, Route A. If you don't, run Route D without pretending it's
 
 **Track your stalls, not your reading.** Once a month, design a random system from the [question bank](../10-appendix/question-bank.html) in 45 minutes with no reference. Where you stall is the only honest measure of progress.
 
-**Keep your sketches.** Redesigning the same system three months later and diffing against your first attempt shows improvement that a progress bar cannot.
+**Keep your sketches.** Redesigning the same system three months later and comparing it against your first attempt shows improvement that a progress bar cannot.
 
 **Interleave, always.** No more than about a week of pure theory before applying some of it. Concepts decay fast when unused, and the decay is invisible until you try to use them.
 

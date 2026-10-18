@@ -23,7 +23,7 @@ Here is what that rubric looks like at essentially every large company, with the
 | Signal | Weight | What it measures |
 |---|---:|---|
 | **Problem navigation** | ~30% | Do you scope, prioritize, and drive — or wait to be led? |
-| **Technical depth** | ~30% | When pushed on one component, do you have a floor? |
+| **Technical depth** | ~30% | When pushed on one component, how many follow-ups deep can you go before you run out of real answers? |
 | **Tradeoff reasoning** | ~25% | Do you justify choices against alternatives and constraints? |
 | **Communication** | ~15% | Can a peer follow your design and disagree productively? |
 
@@ -33,12 +33,12 @@ Notice what's missing: "arrived at the correct architecture." There usually isn'
 
 This is the largest single differentiator, and it is decided in the **first eight minutes**.
 
-The prompt you're given is always underspecified on purpose. "Design Twitter" is not a specification; it's a Rorschach test. What the interviewer is watching:
+The prompt you're given is always underspecified on purpose. "Design Twitter" is not a specification; it's a Rorschach test — deliberately vague, so that what you choose to focus on reveals how you think. What the interviewer is watching:
 
 - Do you ask what scale? (100K users and 500M users are different systems.)
 - Do you establish read/write ratio before choosing a storage strategy?
 - Do you **cut scope explicitly** — "I'm going to treat DMs, search, and ads as out of scope, and focus on feed generation, which I think is the core difficulty here. Push back if you'd rather I go elsewhere"?
-- Do you allocate your own time? "We have 45 minutes; I'd like to spend 10 on requirements and high level, then go deep on fanout."
+- Do you allocate your own time? "We have 45 minutes; I'd like to spend 10 on requirements and high level, then go deep on fanout." (Fanout here means copying each new post into every follower's feed.)
 
 That last behavior is disproportionately powerful and almost nobody does it. A candidate who manages the clock reads as someone who has run projects.
 
@@ -61,6 +61,8 @@ The exchange usually looks like this:
 
 Three levels deep and still substantive. That's a senior signal. Two levels and then "…I'd have to look into it" is a mid-level signal.
 
+In plain terms, the candidate's answers were: a dead cache node sends all its keys' requests to the database at once (a *thundering herd*). The fix is to let only one request per key actually fetch from the database while the others wait for that result (*request coalescing*). Adding a little randomness (*jitter*) to expiry times stops thousands of keys expiring in the same second. Across many servers, a short Redis lock decides which single server does the refill.
+
 **You cannot be deep everywhere.** Nobody is. The strategy is to pick 4–6 areas and be genuinely deep in them — caching, sharding, queues, consistency, and one storage engine is a good set — and be honest at the boundary elsewhere. "I've not operated Spanner myself; my mental model is TrueTime bounds plus Paxos groups per split, but I'd be guessing past that" scores *better* than confident invention. Interviewers detect bluffing far more reliably than candidates expect, and it's often fatal because it makes every other claim suspect.
 
 ## Signal 3 — Tradeoff reasoning (~25%)
@@ -79,12 +81,12 @@ They volunteer the weaknesses of their own design before being asked. "The obvio
 
 ## Signal 4 — Communication (~15%)
 
-Small weight, large blast radius — because a design the interviewer can't follow can't be scored on the other three signals.
+Small weight, but a failure here damages everything else. A design the interviewer can't follow can't be scored on the other three signals, so weak communication drags them all down.
 
 Practical rules:
 
 - **Draw before you talk.** Boxes and arrows first, narration second. Verbal-only architecture is very hard to follow.
-- **Narrate one request end to end.** "A user hits POST /tweet. It lands on the LB, routes to the tweet service, which writes to the DB, publishes to Kafka, and the fanout worker…" This proves the design is coherent, not just a pile of components.
+- **Narrate one request end to end.** "A user hits POST /tweet. It lands on the load balancer, routes to the tweet service, which writes to the DB, publishes to Kafka, and the fanout worker…" This proves the design is coherent, not just a pile of components.
 - **Label your arrows.** Sync or async? What protocol? What data? Unlabeled arrows hide all the interesting decisions.
 - **Keep a parking lot.** When you notice something you don't want to handle yet, say "parking that, coming back if we have time" and write it in a corner. Then actually come back. It signals control rather than avoidance.
 
@@ -103,7 +105,7 @@ In rough order of how often they sink otherwise-fine candidates:
 
 If navigation and tradeoffs are >50% of the score and neither is knowledge-based, then **reading more architectures has sharply diminishing returns after the first ~10 case studies.** Past that point your time is better spent on:
 
-- Timed practice from a blank page (generation, not recognition).
+- Timed practice from a blank page. Producing a design yourself (generation) is a different skill from nodding along to one you're reading (recognition), and the interview tests the first.
 - Saying it out loud — to a person, a webcam, or an empty room. Fluency is trained separately from knowledge.
 - Building depth in a few areas until you can survive three "why?"s in a row.
 

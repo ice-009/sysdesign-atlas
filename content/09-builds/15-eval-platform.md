@@ -65,7 +65,7 @@ Now you have a distributed system, because 200 cases × 2 versions × 1 judge ca
 
 Design decisions that matter here:
 
-**Pairwise, not pointwise.** From [evaluation systems](../07-ai-systems/evaluation-systems.html): ask "which is better, A or B" rather than "rate this 1–5". More reliable, and it directly answers the question being asked. Run both orderings and average to cancel position bias.
+**Pairwise, not pointwise.** From [evaluation systems](../07-ai-systems/evaluation-systems.html): ask "which is better, A or B" rather than "rate this 1–5". More reliable, and it directly answers the question being asked. Judges tend to favour whichever answer they see first (*position bias*), so run each comparison twice — A then B, and B then A — and average the two verdicts.
 
 **Cache on `(input, system_version, prompt_version)`.** Most changes touch one component. A prompt change to step 3 of a pipeline shouldn't re-run steps 1 and 2, and shouldn't re-run the baseline at all.
 
@@ -112,7 +112,7 @@ Two ideas make the difference. A **confidence interval** is the range the true r
 
 Three things to build:
 
-- **Paired comparison.** Both systems run on the same cases; compare per-case. This removes case difficulty as a variance source and roughly halves the sample size needed.
+- **Paired comparison.** Both systems run on the same cases; compare per-case. Some cases are just hard and some easy, and that alone makes scores jump around. Comparing A and B on the *same* case cancels that out, so the only difference left is the change you made — which roughly halves the sample size needed.
 - **Report the minimum detectable effect** next to every result, computed from the suite size. A result smaller than the MDE is not a result.
 - **Per-category breakdown, always.** An aggregate that improves 4 points while one category drops 15 is a regression that shipped. Show the categories sorted by change, worst first.
 
@@ -145,13 +145,13 @@ The platform's real job is not producing a number; it's putting the specific fai
 The engineering constraints that make or break adoption:
 
 - **Under five minutes**, or people merge without waiting.
-- **Deterministic where possible** — temperature 0, pinned model versions — so the same PR gives the same result twice.
+- **Deterministic where possible** — temperature 0 (the setting that makes the model always pick its most likely next token instead of sampling randomly), pinned model versions — so the same PR gives the same result twice.
 - **Cost-capped per run**, with the cost shown in the PR comment. Visible cost keeps suites honest.
 - **Skippable with a reason**, recorded. A hard gate people cannot bypass gets disabled entirely the first time it blocks an urgent fix.
 
 ## Phase 5 — Closing the loop with production
 
-The suite is only as good as its cases, and the best cases come from real failures.
+The suite is only as good as its cases, and the best cases come from real failures. The goal is to grow the **golden set**: the curated, human-checked cases with known-good expected outputs that every change is tested against.
 
 ```diagram
    PRODUCTION                          EVAL PLATFORM
@@ -186,6 +186,8 @@ The judge is a measurement instrument, and an uncalibrated instrument is worse t
      sample 150 cases where the judge made a call
      have humans label the same cases blind
      compute agreement and Cohen's kappa
+     (agreement corrected for chance: 0 = no better
+      than coin-flipping, 1 = perfect agreement)
 
        kappa > 0.6   → trustworthy for gating
        0.4 - 0.6     → advisory only, do not gate

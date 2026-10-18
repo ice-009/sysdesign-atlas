@@ -40,16 +40,18 @@ Data lives in fixed-size **pages** (typically 4–16 KB) arranged in a balanced 
    update the parent, possibly cascading upward.
 ```
 
+Two terms in that picture. The **buffer pool** is the database's in-memory cache of pages — changes are made to the copy in memory first. A **dirty page** is one that has been changed in memory but not yet written back to disk. The WAL (write-ahead log, covered below) is what keeps that change safe in the meantime.
+
 **Strengths:**
 - **Predictable reads.** Every lookup is O(log n) — about 3–4 page reads for any dataset size. There's exactly one place a key can be.
-- **Excellent range scans.** Leaves are sorted and linked.
+- **Excellent range scans.** Leaves are sorted and each one points to the next, so a query like "all orders from 1–7 March" finds the first matching leaf once and then just walks along to its neighbours.
 - **Mature transactional support.** In-place updates fit naturally with [MVCC](transactions-isolation.html) and locking.
 
 **Weaknesses:**
-- **Random writes.** Updates scatter across the disk.
+- **Random writes.** Each update goes to whatever page its key lives on, so a stream of updates lands all over the disk instead of in one continuous run.
 - **Write amplification.** Changing 100 bytes rewrites an entire 8 KB page — and the WAL entry too. Amplification of 10–100× is normal.
-- **Page splits** cause fragmentation and occasional latency spikes.
-- **Random primary keys make it worse** — see the UUID discussion in [Unique ID Generation](../02-building-blocks/unique-id-generation.html).
+- **Page splits** leave half-empty pages behind (fragmentation, which wastes space) and make the occasional write much slower than the rest.
+- **Random primary keys make it worse.** With an increasing key, new rows all go into the rightmost leaf. With a random key such as a UUID, each insert lands in a random leaf, so inserts touch pages all over the tree and split them more often — see the UUID discussion in [Unique ID Generation](../02-building-blocks/unique-id-generation.html).
 
 ## LSM trees
 
@@ -101,11 +103,11 @@ Even so, a read may touch several files, and a read for a **non-existent** key i
 
 ## Compaction
 
-Immutable SSTables accumulate, and updates/deletes are just newer entries shadowing older ones. **Compaction** merges SSTables, discards overwritten values, and drops tombstones.
+Because SSTables are never edited, they pile up. An update doesn't change the old value — it writes a new entry for the same key in a newer file, and reads stop at the newest entry they find, so the old one is hidden but still taking up disk. A delete works the same way: it writes a marker called a **tombstone** that says "this key is gone". **Compaction** merges SSTables, throws away the hidden old values, and drops tombstones once nothing older remains for them to hide.
 
 This is where LSM engines earn their reputation for operational subtlety:
 
-**Size-tiered compaction** merges SSTables of similar size. Cheap on writes, but read performance suffers (many overlapping files) and it can transiently need ~2× the disk space during a large merge.
+**Size-tiered compaction** merges SSTables of similar size. Cheap on writes, but read performance suffers: files cover overlapping key ranges, so a lookup may have to check many of them. It can also briefly need ~2× the disk space during a large merge, because the old input files can't be deleted until the new merged file is complete.
 
 **Leveled compaction** keeps each level non-overlapping and ~10× the previous. Reads touch at most one file per level — much better and more predictable. Costs significantly more write amplification, since data is rewritten as it moves down levels.
 
@@ -120,7 +122,7 @@ The classic tradeoff, worth stating crisply:
 
 **Deletes are the operational trap.** A delete writes a **tombstone**, not a removal. Space isn't reclaimed until compaction, and until then reads must still scan past tombstones. A workload that deletes heavily can build up so many tombstones that reads become dramatically slower — a well-known Cassandra pathology, and a great detail to mention if a design involves lots of deletion or TTL expiry.
 
-**Compaction competes with foreground traffic** for disk and CPU. Poorly tuned compaction shows up as unexplained p99 spikes. This is the main reason LSM engines are considered operationally harder.
+**Compaction competes with foreground traffic** — the reads and writes your users are making — for disk and CPU. Poorly tuned compaction shows up as unexplained p99 spikes: most requests stay fast, but the slowest 1% suddenly get much slower whenever a big merge is running. This is the main reason LSM engines are considered operationally harder.
 
 ## Amplification — the three-way tradeoff
 
@@ -129,6 +131,8 @@ Every storage engine trades among three quantities, and you cannot minimize all 
 - **Read amplification** — disk reads per logical read.
 - **Write amplification** — bytes written per logical byte.
 - **Space amplification** — disk used per logical byte.
+
+"Logical" means what you asked for. If one `GET` costs 3 disk reads, read amplification is 3. If storing 10 GB of data uses 20 GB of disk, space amplification is 2×.
 
 | | B-tree | LSM (leveled) | LSM (size-tiered) |
 |---|---|---|---|
@@ -155,11 +159,13 @@ Both engines need durability before the real write lands, and both solve it the 
    Crash after 1 → replay the WAL on restart
 ```
 
-The WAL is sequential, so it's fast; the expensive random work is deferred and batched. **`fsync` is the actual durability boundary** — an acknowledged write that hasn't been fsynced can vanish in a power loss, which is why "group commit" (batching several transactions' fsyncs) is such a common throughput optimization.
+The WAL is sequential, so it's fast. The expensive random work (updating pages in their real locations) is put off and done later in batches.
+
+**`fsync` is the actual durability boundary.** Writing to a file normally only puts the bytes in the operating system's memory; `fsync` forces them onto the physical disk. An acknowledged write that hasn't been fsynced can vanish in a power loss. Because each fsync is slow, databases use **group commit**: wait a moment, then fsync several transactions' log entries together in one go, so many commits share the cost of one disk flush.
 
 The WAL is also the source of [replication and CDC](cdc-outbox.html) streams — it's already an ordered record of every change.
 
-**Checkpointing** bounds recovery time by periodically flushing dirty state and truncating the log. Long intervals mean less steady-state I/O and slower crash recovery.
+**Checkpointing** stops the log growing forever. Every so often the database writes all changed (dirty) pages to their real place on disk, after which the older part of the log is no longer needed and can be deleted. After a crash, it only has to replay the log from the last checkpoint. The trade-off: infrequent checkpoints mean less background I/O during normal running, but more log to replay — so slower recovery — after a crash.
 
 ## Choosing
 

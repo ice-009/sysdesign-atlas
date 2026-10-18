@@ -25,9 +25,9 @@ Full interview treatment in the [Payment System case study](../case-studies/paym
 
 ## Phase 1 — The ledger, before anything else
 
-**Never store money as a mutable balance column.** `UPDATE accounts SET balance = balance - 50` destroys history, races under concurrency, and can't answer "why is this number what it is?"
+**Never store money as a mutable balance column.** `UPDATE accounts SET balance = balance - 50` has three problems. It overwrites the old value, so history is gone. Two concurrent updates can interfere and lose one of the changes (a race). And when a balance looks wrong, nothing can tell you *why* it is what it is.
 
-Double-entry: every transaction is a set of entries summing to zero.
+Use **double-entry** bookkeeping instead: money never appears or disappears, it only moves. So every transaction is recorded as a set of entries — at least one account debited, at least one credited — and the entries always sum to zero.
 
 ```diagram
    Customer pays ₹500 for an order:
@@ -43,7 +43,7 @@ Double-entry: every transaction is a set of entries summing to zero.
 What this buys you:
 
 - **Entries are immutable.** A mistake is corrected with a *reversing entry*, never an update. History is the truth.
-- **Balance is derived** — `SUM(credits) − SUM(debits)`. Snapshot for performance; entries stay authoritative.
+- **Balance is derived** — `SUM(credits) − SUM(debits)`. You can save a precomputed balance (a snapshot) so you don't re-add every entry on each read, but if the snapshot and the entries ever disagree, the entries win.
 - **The invariant is continuously checkable.** Every transaction sums to zero, and you can verify that on a schedule. Bugs become *detectable* rather than silent.
 
 **Store amounts as integers in the smallest unit.** Never floats. Store the currency alongside every amount; never assume.
@@ -79,12 +79,13 @@ Details that separate a working implementation from a broken one:
 - **Store and replay the exact response**, including the charge ID. A retry must return the *same* charge, not a fresh success.
 - **Hash the request body.** A key reused with different parameters is a client bug that must fail loudly, not silently succeed.
 - **Pass the key through to the card network.** Your retry must not create a second charge downstream either.
+- **Let the unique constraint do the check.** "SELECT to see if the key exists, then INSERT" has a gap: two simultaneous retries can both see "not there" and both proceed. Inserting directly and letting the database's `UNIQUE` constraint reject the second one closes that gap — only one insert can ever win.
 
-**The ambiguity is fundamental.** If you call the provider and time out, you cannot know whether the charge happened — that's the two generals problem, not a gap in your design. The resolution is to *query* by your idempotency key before retrying, and to reconcile afterwards. Saying this plainly beats pretending a retry is safe.
+**The ambiguity is fundamental.** If you call the provider and time out, you cannot know whether the charge happened. Maybe your request was lost; maybe the charge went through and only the reply was lost — from your side the two look identical. That's the two generals problem: no protocol over an unreliable network can remove that uncertainty, so it's not a gap in your design. The resolution is to *query* by your idempotency key before retrying, and to reconcile afterwards. Saying this plainly beats pretending a retry is safe.
 
 ## Phase 3 — Ordering the saga
 
-Payment spans systems you don't control, so [2PC is unavailable](../distributed/distributed-transactions.html). Order the steps so irreversible ones come last:
+Payment spans systems you don't control, so [2PC is unavailable](../distributed/distributed-transactions.html) — two-phase commit needs every participant to agree to commit together, and a card network won't take part in your transaction. Instead you use a **saga**: a sequence of separate steps, each with an "undo" (a compensating action) in case a later step fails. Order the steps so irreversible ones come last:
 
 ```diagram
    1. Reserve inventory      reversible (TTL expiry)
@@ -93,7 +94,7 @@ Payment spans systems you don't control, so [2PC is unavailable](../distributed/
    4. Confirm order          forward-only from here
 ```
 
-The **pivot** is the point of no return — the last step you can still undo cleanly. **Before it, compensate; after it, roll forward.** If step 4 fails after the card was charged, you do not silently drop it — you retry until the order is confirmed, or issue a refund as a deliberate, recorded action. "Money taken, nothing delivered, no record" is precisely the failure this ordering prevents.
+The **pivot** is the point of no return — the step that can't be cleanly undone. Everything before it is cheap to reverse, so it goes first. **Before it, compensate (undo the earlier steps); after it, roll forward (keep retrying the remaining steps until they succeed).** If step 4 fails after the card was charged, you do not silently drop it — you retry until the order is confirmed, or issue a refund as a deliberate, recorded action. "Money taken, nothing delivered, no record" is precisely the failure this ordering prevents.
 
 ## Phase 4 — Reconciliation
 
@@ -119,7 +120,7 @@ A **webhook** is the reverse of an API call: instead of you asking for updates, 
 
 **Inbound** (provider → you): assume the same event can arrive twice, so recognise repeats by the provider's event ID, and append every event to a log *before* acting on it. And **don't rely on webhooks alone** — poll for anything stuck in `processing` past a threshold, because a webhook that never arrives is silent.
 
-**Outbound** (you → merchants): the [outbox pattern](../data/cdc-outbox.html) — write the event in the same transaction as the state change, with a relay publishing it. Retry with exponential backoff, sign the payload so merchants can verify authenticity, and expose a replay endpoint for when their endpoint was down.
+**Outbound** (you → merchants): use the [outbox pattern](../data/cdc-outbox.html). Write the event into an `outbox` table in the same database transaction as the state change, and have a separate relay process read that table and send the webhooks. Either both the change and the event are saved, or neither is — so you can never charge a card and then forget to tell the merchant. Retry with exponential backoff, sign the payload so merchants can verify authenticity, and expose a replay endpoint for when their endpoint was down.
 
 ## The decision log
 

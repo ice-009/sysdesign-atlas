@@ -22,8 +22,8 @@ There are twenty-three classic ones. In an SDE-2 interview you will use about si
 |---|---|---|
 | "…different / depending on / configurable" | **Strategy** | Swap one piece of logic for another |
 | "…create the right kind of X based on input" | **Factory** | One place knows which class to build |
-| "…tell everyone when Y happens" | **Observer** | One event, many listeners, loosely joined |
-| "…behaves differently while it's in state Z" | **State** | Only legal transitions, no boolean soup |
+| "…tell everyone when Y happens" | **Observer** | One event, many listeners — and the sender doesn't need to know who they are |
+| "…behaves differently while it's in state Z" | **State** | Only legal transitions, instead of a tangle of `isPaid`/`isShipped` flags |
 | "…optional extras that combine" | **Decorator** | Stack behaviour without a class per combination |
 | "…there must be exactly one" | **Singleton** | (Careful — see below) |
 | "…lots of optional settings" | **Builder** | Readable construction, validated once |
@@ -59,7 +59,7 @@ class ExitTerminal {
 
 **Say this:** *"Pricing is the requirement most likely to change, so it goes behind a strategy. A weekend surcharge becomes a new class rather than an edit."*
 
-Strategy is the workhorse because nearly every LLD problem hides one. Pricing, matching, ranking, eviction, retrying, routing, scheduling, discounting, splitting a bill — all strategies. When you're stuck for something intelligent to say about future changes, ask yourself: *what is the policy in this system?* Then put it behind an interface.
+Strategy is the workhorse because nearly every LLD problem hides one. Pricing, matching, ranking, eviction (choosing what to throw out of a full cache), retrying, routing, scheduling, discounting, splitting a bill — all strategies. When you're stuck for something intelligent to say about future changes, ask yourself: *what is the policy in this system* — the business rule someone will want to tweak, like how fees are worked out or which driver gets a ride? Then put it behind an interface.
 
 ## Factory — one place that knows how to build things
 
@@ -113,7 +113,7 @@ class Order {
 
 **"What if a listener is slow?"** Notifying them one by one makes the publisher as slow as the slowest listener. Hand the work to a thread pool or a queue instead.
 
-Notice the link to the bigger picture: this is exactly why real systems put a message broker here. See [Message Queues](../building-blocks/message-queues.html).
+Notice the link to the bigger picture: this is exactly why real systems put a *message broker* here — a separate service (like Kafka or RabbitMQ) that accepts the event instantly and delivers it to each listener on its own schedule, so a slow or broken listener can't hold up the publisher. See [Message Queues](../building-blocks/message-queues.html).
 :::
 
 ## State — when behaviour depends on what happened before
@@ -143,7 +143,7 @@ class Shipped implements OrderState {
 }
 ```
 
-The payoff to name out loud: **illegal moves become impossible rather than merely unlikely**, and all the rules sit in one readable place. This is the pattern for lifts, orders, bookings, ATMs, vending machines and traffic lights — see [Elevator System](elevator-system.html), [Vending Machine](vending-machine.html) and [ATM](atm.html).
+The payoff to name out loud: **illegal moves become impossible rather than merely unlikely**, and all the rules sit in one readable place. With booleans, nothing stops a bug from setting `isShipped = true` on an unpaid order. With state objects, a `Created` order has no method that ships it — the only way forward is through `pay`. This is the pattern for lifts, orders, bookings, ATMs, vending machines and traffic lights — see [Elevator System](elevator-system.html), [Vending Machine](vending-machine.html) and [ATM](atm.html).
 
 There's a lighter version that is often the better answer in 40 minutes: an `enum` of states plus a `Map<State, Set<State>>` listing which moves are legal. Fewer classes, same guarantee. Say you'd start there and move to state classes when each state grows real behaviour.
 
@@ -171,7 +171,7 @@ class Milk extends CoffeeAddOn {
 Coffee order = new Milk(new Caramel(new Espresso()));  // no class explosion
 ```
 
-Two real examples worth mentioning: Java's `new BufferedInputStream(new FileInputStream(...))`, and web middleware chains (auth → logging → rate limit → handler), which are the same idea one level up.
+Two real examples worth mentioning: Java's `new BufferedInputStream(new FileInputStream(...))`, where the outer stream adds buffering around the inner one; and web middleware chains (auth → logging → rate limit → handler), where each layer wraps the next and adds one behaviour before passing the request on.
 
 ## Facade — one simple door into a complicated subsystem
 
@@ -217,10 +217,10 @@ You'll recognise the facade in most LLD answers already: the `ParkingLot`, `Vend
 enum ConfigStore { INSTANCE;  /* thread-safe and concise */ }
 ```
 
-The enum version is the one to write. The older double-checked-locking version is a classic quiz question — know that the field must be `volatile`, and that most codebases have moved on.
+The enum version is the one to write: Java itself guarantees exactly one `INSTANCE`, even with many threads. The older *double-checked locking* version — check if the instance is null, lock, check again, then create it — is a classic quiz question. Know that its field must be `volatile` (otherwise another thread can see a half-constructed object), and that most codebases have moved on.
 
 :::warn Say the downside before they do
-Singleton is the pattern most likely to be used against you. It is global state that anything can change: it makes testing hard (no way to substitute a fake), it hides what a class actually depends on, and under threads it becomes a bottleneck.
+Singleton is the pattern most likely to be used against you. It is global state that anything can change, which causes three problems. It makes testing hard: code calls `ConfigStore.INSTANCE` directly, so there's no way to substitute a fake. It hides what a class actually depends on, because the dependency isn't in the constructor. And under threads it becomes a bottleneck: if it uses a lock, every thread in the program queues for that one object.
 
 The senior answer: *"I'd have one instance, but I'd create it at startup and pass it in, rather than a static `getInstance()`. Same single instance, still testable, no global state."*
 :::
@@ -238,7 +238,7 @@ Pizza p = new Pizza.Builder(Size.LARGE)
         .build();                      // all the checking happens here, once
 ```
 
-The point to make: **the object is only ever handed out in a valid state.** `build()` verifies the rules, so a half-built pizza never escapes. It also lets the finished object be immutable, which the threading question will thank you for.
+The point to make: **the object is only ever handed out in a valid state.** `build()` verifies the rules, so a half-built pizza never escapes. It also lets the finished object be immutable — all the setting happens on the builder, so the `Pizza` itself needs no setters. Immutable objects are safe to share between threads, which makes the threading follow-up much easier to answer.
 
 ## Adapter, Command, Repository — the quick three
 
@@ -246,7 +246,7 @@ The point to make: **the object is only ever handed out in a valid state.** `bui
 
 **Command** turns an action into an object: `interface Command { void execute(); void undo(); }`. Trigger words: undo, redo, job queue, scheduling, macro, audit log. If a problem mentions undo, this is the answer and there isn't a close second.
 
-**Repository** is a collection-shaped interface hiding where data actually lives: `interface SpotRepository { Optional<Spot> findFreeSpot(VehicleSize s); void save(Spot s); }`. In an interview it lets you say "I'll assume an in-memory implementation, with a database behind it in production" and move on without designing a schema nobody asked for.
+**Repository** is an interface that looks like a simple collection — find things, save things — while hiding where the data actually lives (memory, a database, a file): `interface SpotRepository { Optional<Spot> findFreeSpot(VehicleSize s); void save(Spot s); }`. In an interview it lets you say "I'll assume an in-memory implementation, with a database behind it in production" and move on without designing a schema nobody asked for.
 
 ## Using patterns without sounding like a catalogue
 

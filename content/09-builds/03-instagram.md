@@ -59,7 +59,7 @@ Profile pages work. No feed yet. This ships in a week and is genuinely useful.
    likes       (post_id, user_id, created_at)
 ```
 
-Shard `posts` on `user_id`: it's high-cardinality, present in the profile query, and keeps a user's posts co-located so a profile page is a single-shard read. See [Sharding](../building-blocks/sharding.html).
+Shard `posts` on `user_id`, for three reasons. It's high-cardinality — there are hundreds of millions of distinct values, so data spreads evenly across shards. The profile query already filters by it, so the router knows which shard to ask. And all of one user's posts land on the same shard, so a profile page is a single-shard read. See [Sharding](../building-blocks/sharding.html).
 
 **Index `follows` in both directions.** You need "who do I follow" for reads and "who follows me" for fanout. Two indexes, or two tables — either way, both directions.
 
@@ -73,7 +73,10 @@ The obvious implementation: at read time, fetch recent posts from everyone you f
      → SELECT * FROM posts WHERE user_id IN (...) ORDER BY created_at LIMIT 20
 ```
 
-**Why this dies:** that's a 200-way scatter-gather across shards, executed 750,000 times per second at peak. Latency is bounded by the slowest shard ([tail amplification](../fundamentals/latency-throughput.html)), and cost scales with follow count, not result size.
+**Why this dies:** the 200 accounts you follow live on many different shards, so one feed load sends a query to each of those shards and waits for all of them to answer (a *scatter-gather*). That happens 750,000 times per second at peak. Two things go wrong:
+
+- **You wait for the slowest shard.** If each shard is slow only 1% of the time, a request that touches many shards hits at least one slow one most of the time ([tail amplification](../fundamentals/latency-throughput.html)).
+- **Cost grows with how many people you follow, not with what you show.** You only display 20 posts, but you paid to query 200 accounts to find them.
 
 You've put the expensive work on the frequent operation. Exactly backwards for a 250:1 ratio.
 
@@ -120,12 +123,12 @@ Reads become a single sorted-set read. The 250:1 ratio now works *for* you.
      3. merge by timestamp, return top 20
 ```
 
-This works because follower counts follow a power law: the overwhelming majority of accounts are far below any reasonable threshold, so nearly every post is pushed and reads stay cheap. And you follow only a handful of celebrities, so the pull portion is small and bounded.
+This works because follower counts follow a power law — a tiny number of accounts have enormous followings, and almost everyone else has very few. The overwhelming majority of accounts are far below any reasonable threshold, so nearly every post is pushed and reads stay cheap. And you follow only a handful of celebrities, so the pull portion is small and bounded.
 
 **Two refinements worth naming:**
 
-- The threshold must be **evaluated at post time** against current follower count, and it needs **hysteresis** (promote at 10K, demote at 8K) or accounts hovering at the boundary flip between strategies on every post.
-- Celebrity posts are read by everyone, so they cache at close to a 100% hit rate. The pull path is cheap precisely because it's concentrated.
+- The threshold must be **evaluated at post time** against current follower count, and it needs **hysteresis** — different thresholds for going up and coming down. Promote an account to celebrity at 10K followers, but only demote it back below 8K. With a single number, an account going 9,999 → 10,001 → 9,998 would switch strategies on every post, and its posts would end up partly pushed and partly pulled.
+- Celebrity posts are read by everyone, so they cache at close to a 100% hit rate. Millions of readers pull the *same* few posts, so after the first read each one is served straight from cache. The pull path is cheap precisely because the demand is concentrated on so few posts.
 
 ## Phase 5 — Hydration and counts
 
@@ -141,7 +144,7 @@ The feed cache stores only a list of post IDs — cheap to build and cheap to st
 
 Batch everything. Twenty sequential lookups would be 20 round trips; one batched call is one.
 
-**Counts must never be a synchronous row update.** A viral post would make one row take 50,000 writes/s. Instead: publish like events to Kafka, aggregate in a stream processor, store rollups, and serve approximate counts. Users cannot tell the difference between 1,203,847 and "1.2M" — and the product should display the rounded version anyway, which makes the approximation invisible by design.
+**Counts must never be a synchronous row update.** A viral post would make one row take 50,000 writes/s. Instead: publish like events to Kafka, and have a stream processor add them up in batches (say, "+347 likes for post X in the last 5 seconds"). It writes those running totals (rollups) to storage once per batch, and you serve the slightly-behind approximate count. Users cannot tell the difference between 1,203,847 and "1.2M" — and the product should display the rounded version anyway, which makes the approximation invisible by design.
 
 ## The decision log
 
@@ -154,7 +157,7 @@ Batch everything. Twenty sequential lookups would be 20 round trips; one batched
 | Async fanout via Kafka | Synchronous | Post must return in ~50ms; fanout takes longer |
 | Counts via stream aggregation | `UPDATE ... SET count = count + 1` | Viral post = one hot row at 50K writes/s |
 | Shard posts on `user_id` | Shard on `post_id` | Profile page becomes a single-shard read |
-| Filter deletes at read time | Scrub every feed cache | Deleting from 100M feeds is the fanout problem again |
+| Filter deletes at read time | Scrub every feed cache | Removing one post from 100M cached feeds is the fanout problem again; instead, hydration skips post IDs that no longer exist |
 
 ## What you'd cut for v1
 

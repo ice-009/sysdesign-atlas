@@ -35,6 +35,8 @@ Cost per token is derivable from three quantities you already know how to comput
    70B model at FP8, tensor-parallel across 8:
 
      TPOT (from inference arithmetic):
+       (70 GB of weights ÷ 8 GPUs = 8.75 GB read per GPU
+        per token)
        8.75 GB per GPU / 3 TB/s × 1.4 overhead  ≈ 4.1 ms
        → 244 tokens/s per request
 
@@ -47,8 +49,10 @@ Cost per token is derivable from three quantities you already know how to comput
    At U = 0.45 (realistic for a product with diurnal traffic):
      $0.125 / 0.45          = $0.28 per 1M output tokens
 
-   INPUT tokens are cheaper. Prefill is compute-bound and
-   batches at very high arithmetic intensity, so it processes
+   INPUT tokens are cheaper. Prefill handles the whole prompt
+   in one pass, so each weight read from memory is used for
+   thousands of tokens at once (very high "arithmetic
+   intensity" — lots of maths per byte read). It processes
    roughly 4-8× more tokens/second than decode:
      ≈ $0.04-0.07 per 1M input tokens
 
@@ -92,8 +96,8 @@ The uncomfortable conclusion is that **the cost problem is usually a traffic-sha
 |---|---|---|
 | **Quantization to FP8** | ~2× TPOT and 2× memory | Small quality loss |
 | **Prefix caching** | Removes most prefill in chat | Memory, routing complexity |
-| **Continuous batching** | 2–4× throughput | Already table stakes |
-| **Speculative decoding** | 2–3× latency at low batch | *Costs* throughput at high batch |
+| **Continuous batching** | 2–4× throughput | None extra — every serious engine already does it |
+| **Speculative decoding** (a small model drafts several tokens; the big model checks them in one pass) | 2–3× latency at low batch | *Costs* throughput at high batch, where rejected drafts waste compute the batch could have used |
 | **Larger batch** | More throughput | Worse TTFT |
 | **GQA / smaller KV** | More concurrency → bigger batch | Model architecture choice |
 | **Smaller model** | Proportionally cheaper | Quality, and it's a real quality drop |
@@ -132,6 +136,8 @@ The decision that gets made on vibes and should be made on arithmetic.
      Self-host cost:       $0.28 / 1M output tokens (from above)
      Node cost:            $22/hour = $16,060/month
      Engineering:          1.5 FTE ≈ $30,000/month fully loaded
+                           (1.5 full-time engineers, counting
+                            salary plus benefits and overhead)
      Fixed monthly cost:   ~$46,000
 
    BREAK-EVEN
@@ -154,7 +160,7 @@ The arithmetic says what practitioners find: **most teams should use an API.** S
 - **Data cannot leave your infrastructure** — regulatory or contractual, not preference.
 - **You need a custom or fine-tuned model** that no API serves.
 - **Latency requires colocation** with your other services.
-- **You already have GPUs** for training, and inference can backfill idle capacity — this changes the marginal cost dramatically and is the most commonly overlooked case.
+- **You already have GPUs** for training, and inference can backfill idle capacity. Those GPUs are paid for whether or not they're busy, so the extra cost of serving on them is close to zero. This is the most commonly overlooked case.
 
 The costs that get left out of self-hosting estimates: on-call for a GPU fleet, capacity planning with quarter-long lead times, model upgrade work, and the opportunity cost of the engineers doing it. The $30k/month engineering line above is not padding.
 
@@ -180,7 +186,7 @@ Once you're spending meaningfully, you need to know on what — and default logg
 ```
 
 :::trap Agents make cost unbounded per request
-A chat request costs a bounded, predictable amount. An [agent](../07-ai-systems/agent-architectures.html) loop can call the model twenty times, each with a context that grows as the trajectory accumulates.
+A chat request costs a bounded, predictable amount. An [agent](../07-ai-systems/agent-architectures.html) loop can call the model twenty times. Each call re-sends everything so far — the task, every previous step, every tool result — so the context gets longer with every turn.
 
 ```
    Turn 1:  2,000 tokens
@@ -194,7 +200,7 @@ A chat request costs a bounded, predictable amount. An [agent](../07-ai-systems/
    → 120× the cost, from the same user action.
 ```
 
-The consequences: a per-request cost ceiling is mandatory, not optional; token budgets must be enforced in the agent loop itself; and a runaway loop needs a circuit breaker. Several companies have discovered this through a five-figure bill from a single stuck agent.
+The consequences: a per-request cost ceiling is mandatory, not optional; token budgets must be enforced in the agent loop itself; and a runaway loop needs a circuit breaker that stops it automatically once spend or step count crosses a limit. Several companies have discovered this through a five-figure bill from a single stuck agent.
 :::
 
 **Reasoning models move cost to the output side.** A model that thinks before answering can generate 5,000–50,000 hidden reasoning tokens on a hard question, billed as output — the most expensive token type — and served by the bandwidth-bound decode phase. Most such models expose a reasoning-effort or thinking-budget setting: use a low budget for routine traffic and a high one only where accuracy pays for it, and track reasoning tokens as their own line in cost attribution. [Serving reasoning models](serving-reasoning-models.html) covers the infrastructure side.

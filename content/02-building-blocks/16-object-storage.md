@@ -21,7 +21,7 @@ First, the term: **object storage** is a service that holds whole files — phot
 
 Why not keep them in the database:
 - **Backups become impossible.** A 5 TB database of photos takes hours to back up and longer to restore. Your recovery time is now measured in hours for reasons that have nothing to do with your actual data.
-- **Replication cost.** Every byte gets shipped to every copy.
+- **Replication cost.** Every byte gets shipped to every replica. Upload a 50 MB video and each read replica has to receive 50 MB too, delaying the small, important row changes queued behind it.
 - **It poisons your cache.** Databases keep hot pages in memory; giant files push out the index pages and popular rows that genuinely needed to be there, so *unrelated* queries slow down.
 - **It's the wrong price.** Object storage costs roughly an order of magnitude less per GB than provisioned database storage, and scales without your involvement.
 - **Serving.** You cannot put a CDN in front of a database row, but object storage integrates with CDNs natively.
@@ -50,13 +50,13 @@ The database stays small, fast, and cheap to back up. The bytes live somewhere b
 A flat key-value store for immutable blobs, addressed by key, accessed over HTTP. Not a filesystem — there are no real directories (prefixes only look like paths), no partial in-place updates, and no rename (a rename is a copy plus a delete).
 
 **Properties:**
-- **Extreme durability** — typically ~11 nines, achieved with erasure coding across multiple AZs. Effectively, you will not lose an object.
+- **Extreme durability** — typically ~11 nines (99.999999999% chance a stored object survives a year). It's achieved with erasure coding (explained below) — each object is cut into pieces spread across several availability zones (AZs, physically separate data centres). Effectively, you will not lose an object.
 - **Lower availability than durability** — around 99.9–99.99%. The bytes are safe; occasionally you can't reach them. Design for retries.
 - **Effectively unlimited capacity**, no provisioning.
 - **Strong read-after-write consistency** for new objects in modern implementations (this was famously eventual for years — worth knowing, since older material still says otherwise).
 - **Object-level operations only** — replace the whole object; you can't edit a byte in place.
 
-Strong consistency plus conditional writes ("create only if absent", "replace only if unchanged") turned object storage into something you can build a database on, not just next to — see [databases on object storage](../04-data/databases-on-object-storage.html).
+Strong consistency plus conditional writes ("create only if absent", "replace only if unchanged") changed what object storage can do. Conditional writes let two writers race safely — only one of them wins — which is the basic guarantee a database needs. So object storage is no longer just somewhere a database puts its backups; databases can now keep their actual data in it — see [databases on object storage](../04-data/databases-on-object-storage.html).
 
 ## Upload: use presigned URLs
 
@@ -80,7 +80,13 @@ The naive design routes uploads through your application servers instead. Don't.
    app: verify object exists & size, write metadata row
 ```
 
-**Why this matters:** your application tier never touches the bytes. It stays small and stateless; upload bandwidth doesn't scale with your fleet; a 10-minute upload on a bad mobile connection doesn't occupy a request thread. The signed URL encodes permissions, expiry, and constraints (max size, content type) cryptographically.
+**Why this matters:** your application tier never touches the bytes. So:
+
+- It stays small and stateless.
+- Doubling upload traffic doesn't mean doubling your app servers — the storage service absorbs the bandwidth.
+- A 10-minute upload on a bad mobile connection doesn't occupy one of your request threads for 10 minutes.
+
+The signed URL carries its permissions, expiry, and constraints (max size, content type) inside it, protected by a cryptographic signature — the client can't edit them without invalidating the URL.
 
 **The important detail:** never trust the client's "done" call blindly. **Verify** the object exists and matches expectations (size, content type, and ideally a checksum) before writing the metadata row — otherwise a client can create metadata pointing at nothing, or claim a file it never uploaded.
 
@@ -98,7 +104,9 @@ For large files, a single HTTP PUT is fragile — a dropped connection at 90% me
    3. complete(upload_id, [etags]) → object assembled
 ```
 
-Benefits: parallel uploads saturate available bandwidth, failures retry one part instead of the whole file, and you can upload while still generating data.
+Each part upload returns an **ETag** (a fingerprint of that part), and the final `complete` call lists them so the storage service knows which parts to stitch together, in which order.
+
+Benefits: parallel uploads use all the available bandwidth, failures retry one part instead of the whole file, and you can upload while still generating data.
 
 **Operational detail worth knowing:** the parts of an abandoned upload sit there costing money even though no finished file ever appeared, and they're invisible in a normal file listing. Set a rule that automatically bins incomplete uploads after a few days — a genuinely common source of surprise bills.
 
@@ -123,7 +131,7 @@ Worth knowing for a deep dive.
 
 **Replication** — store 3 full copies. Tolerates 2 failures, costs 3× storage, and recovery is a simple copy.
 
-**Erasure coding** — split the object into *k* data shards, compute *m* parity shards, distribute all *k+m*. Any *k* shards reconstruct the object.
+**Erasure coding** — split the object into *k* data shards, then compute *m* extra **parity shards** — redundant pieces calculated from the data, a bit like a checksum you can rebuild from. Store all *k+m* shards on different machines. Any *k* of them are enough to rebuild the whole object.
 
 ```diagram
    Reed-Solomon (10, 4):
@@ -132,14 +140,14 @@ Worth knowing for a deep dive.
      Storage overhead: 1.4×  (vs 3× for triple replication)
 ```
 
-Same or better fault tolerance at less than half the storage cost. The tradeoff: reconstruction requires reading *k* shards from *k* different nodes and doing CPU work, so a degraded read is slower and more network-intensive.
+Same or better fault tolerance at less than half the storage cost. The tradeoff shows up in a **degraded read** — a read while one of the shards is missing. To rebuild the object you must fetch *k* shards from *k* different nodes and do CPU work to recompute it, so a degraded read is slower and more network-intensive than reading one replica.
 
 This is why object storage uses erasure coding (cheap, durable, and reads are rarely degraded) while databases use replication (a replica can serve reads immediately with no reconstruction).
 
 ## Serving media
 
-- **Always front it with a [CDN](cdn.html).** Object storage egress is expensive and its latency is a full round trip to the region.
-- **Immutable keys.** Include a content hash or version in the key so objects can be cached forever and updates create new keys — no invalidation needed.
+- **Always front it with a [CDN](cdn.html).** Object storage *egress* (data transferred out to the internet) is billed per GB and is expensive, and every request is a full round trip to the storage region.
+- **Immutable keys.** Include a content hash or version in the key — `avatar_42_v3.jpg` rather than `avatar_42.jpg`. The bytes behind a key then never change, so CDNs and browsers can cache it forever. When the user uploads a new avatar, it gets a new key (`_v4`) and the app points to that — so you never have to tell caches to throw away a stale copy (invalidation).
 - **Generate derivatives on upload.** Thumbnails and resized variants should be produced asynchronously by a worker after upload, not on every read. Store each as its own object.
 - **Or resize on the fly at the edge**, cached — better when the set of variants is large or unpredictable, since you don't pre-generate variants nobody requests.
 - **Signed URLs with short expiry** for private content, and a CDN configured to respect them.
@@ -162,7 +170,7 @@ The standard shape for any upload-and-process system ([video](../05-case-studies
                                  mark ready, notify user
 ```
 
-Key properties: the upload completes fast and independently of processing; processing is retriable and scales separately; and the user gets a "processing" state rather than a blocked request. Making the workers **idempotent** (keyed on the object version) matters, because the queue is at-least-once and you *will* process the same object twice.
+Key properties: the upload completes fast and independently of processing; processing is retriable and scales separately; and the user gets a "processing" state rather than a blocked request. Making the workers **idempotent** — safe to run twice on the same input — matters. The queue delivers **at least once**: if a worker crashes before acknowledging a message, the message is redelivered, so you *will* process the same object twice. Key the work on the object version (e.g. write the thumbnail to `8821_v1_thumb.jpg`), so a second run just overwrites the same output instead of creating duplicates.
 
 :::exercise Design the storage tier
 1. 500M images averaging 800 KB, 3× replication versus (10,4) erasure coding. Compute stored bytes, durability, and the cost of reconstructing one lost object.

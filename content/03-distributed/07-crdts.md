@@ -40,7 +40,7 @@ Convergence follows from three algebraic properties of the merge function:
 
 Those three properties are exactly what "order doesn't matter, grouping doesn't matter, repeats don't matter" means formally. (The mathematical name for a structure with them is a *join-semilattice*, and merging is its *least upper bound* — but the three lines above are the whole content.)
 
-The consequence: merging only ever moves a replica forwards, never backwards, so given the same updates every replica arrives at the same place.
+The consequence: merging only ever moves a replica forwards, never backwards (in the counter below, each number only ever goes up), so given the same updates every replica arrives at the same place.
 
 The practical payoff: because merge is idempotent and commutative, you can use an **unreliable, unordered, at-least-once** transport. Duplicates are harmless, reordering is harmless, retries are harmless. This is exactly what [idempotency](idempotency.html) buys you, generalized to a whole data structure.
 
@@ -48,7 +48,7 @@ The practical payoff: because merge is idempotent and commutative, you can use a
 
 **State-based** — each replica periodically sends its *whole current state*, and the receiver merges it in. Simple and extremely tolerant of a bad network: any subset of those messages, in any order, still converges. The cost is bandwidth when the state is large, which *delta* variants fix by sending only what recently changed.
 
-**Operation-based** — replicas broadcast the individual *operations* ("x was added"). Far less data on the wire, but now the network must deliver every operation exactly once and in causal order, which is real infrastructure work.
+**Operation-based** — replicas broadcast the individual *operations* ("x was added"). Far less data on the wire, but now the network must deliver every operation exactly once and in causal order — if operation B was made after seeing operation A, every replica must receive A before B (you can't apply "remove x" before the "add x" it refers to). Building a transport that guarantees this is real infrastructure work.
 
 Most production systems use state-based or delta-based, because the transport requirements are so much weaker.
 
@@ -66,17 +66,17 @@ Each replica has its own slot and only ever increments its own.
    value = sum = 13
 ```
 
-Element-wise max is commutative, associative, and idempotent. Increments are never lost — which is precisely what a naive `counter++` on two replicas fails to guarantee.
+Element-wise max is commutative, associative, and idempotent. Increments are never lost — which is precisely what a naive `counter++` on two replicas fails to guarantee. With a single shared number, both replicas start at 10 and each increments to 11. When they sync, they see two values of 11 and have no way to tell that the right answer is 12.
 
 ### PN-Counter (increment and decrement)
 
-Two G-Counters: one for increments, one for decrements. Value = sum(P) − sum(N). You can't just decrement a G-Counter, because max() would discard it.
+Two G-Counters: one for increments, one for decrements. Value = sum(P) − sum(N). You can't just decrement a G-Counter, because merging takes the max: if your slot drops from 5 to 4, the next merge sees another replica's stale copy saying 5, keeps the 5, and your decrement vanishes.
 
 Use for: like counts, view counts, inventory *estimates*, vote tallies.
 
 ### G-Set / 2P-Set
 
-A grow-only set merges by union — trivially convergent. Adding removal is where it gets interesting: a **2P-Set** keeps a separate "tombstone" set of removed elements, but then an element can never be re-added.
+A grow-only set merges by union — trivially convergent. Adding removal is where it gets interesting: a **2P-Set** ("two-phase set") keeps a second grow-only set of removed elements, called *tombstones* — markers that say "this was deleted". An element is present if it's in the add-set and not in the tombstone set. The catch: the tombstone set can only grow too, so once an element is removed it stays removed forever and can never be re-added.
 
 ### LWW-Element-Set
 
@@ -107,14 +107,14 @@ The rule "add wins over a concurrent remove" matches what users expect: if you r
 
 The hard case: collaborative text editing, where concurrent inserts at the same position must produce a sensible order without a coordinator.
 
-The trick is to give each character a **globally unique, densely orderable identifier** — typically a fractional position plus a replica ID — so a new character can always be placed *between* two existing ones without renumbering anything.
+The trick is to give each character a **globally unique, densely orderable identifier** — typically a fractional position plus a replica ID. "Densely orderable" means there's always room for another identifier between any two. If "a" sits at position 1 and "b" at position 2, a character typed between them gets 1.5, the next one 1.75, and so on — without renumbering anything. The replica ID breaks ties when two users pick the same position at the same moment.
 
 This is what powers modern collaborative editors built on Yjs and Automerge.
 
 :::goat CRDT vs OT for collaborative editing
-Worth knowing for the [Google Docs question](../05-case-studies/collaborative-editor.html). **Operational Transformation** transforms concurrent operations against each other to preserve intent; it needs a central server to define a canonical order, and correct transformation functions are famously difficult to get right.
+Worth knowing for the [Google Docs question](../05-case-studies/collaborative-editor.html). **Operational Transformation** (OT) adjusts each incoming edit to account for edits that happened concurrently. If Alice inserts "X" at position 5 while Bob deletes the character at position 2, then wherever Bob's delete is applied first, Alice's insert is shifted to position 4 so it still lands where she meant. It needs a central server to decide the one official order of edits, and correct transformation functions are famously difficult to get right.
 
-**CRDTs** need no central authority and are correct by construction, at the cost of per-character metadata (which grows the document) and tombstones that must be garbage collected.
+**CRDTs** need no central authority and are correct by construction. The cost is per-character metadata (which grows the document) and tombstones for deleted characters that must eventually be cleaned up.
 
 "OT is server-centric and battle-tested at scale in existing products; CRDTs are peer-to-peer capable and simpler to prove correct, but pay a metadata cost. For a server-mediated product I'd lean OT or a server-ordered log; for offline-first or peer-to-peer, CRDTs." That's a nuanced answer that shows you know both.
 :::

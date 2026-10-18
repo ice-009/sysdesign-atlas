@@ -36,7 +36,7 @@ Every one of these five is called "durable" by someone. They differ by roughly s
 
 ## Why a log, rather than just writing the data
 
-The naive approach — update the B-tree page in place and be done — fails on the crash case. A page update touches multiple pages (the leaf, maybe a parent after a split, maybe a free-space map). A crash halfway through leaves the tree structurally corrupt, and there is no way to tell which of the writes landed.
+The naive approach — update the B-tree page in place and be done — fails on the crash case. A single logical update often touches multiple pages: the leaf, maybe a parent after a split, maybe the free-space map (the database's record of which pages have room). Those are separate disk writes. A crash halfway through can leave, say, a parent pointing at a leaf that was never written — the tree is structurally corrupt, and nothing on disk tells you which of the writes landed.
 
 The **write-ahead log** — WAL — solves this with one rule. Before touching the real data, write down what you're *about* to do, in a file you only ever append to:
 
@@ -66,12 +66,21 @@ This buys three things at once:
 
 1. **Crash recovery.** On restart, replay the log from the last checkpoint. Any change that was acknowledged is in the log; any change in the log but not in the pages gets reapplied.
 2. **Sequential writes instead of random ones.** The log is append-only. As [the hardware numbers](../01-foundations/hardware-numbers.html) show, sequential writes are dramatically faster than scattered page updates — so the WAL makes commits *faster*, not slower, despite being extra work.
-3. **A replication stream for free.** The log is already an ordered record of every change. Ship it to a follower and you have physical replication; decode it and you have [CDC](cdc-outbox.html).
+3. **A replication stream for free.** The log is already an ordered record of every change. Ship it to a follower that replays it and you have physical replication — a byte-for-byte copy of the database on another machine. Decode it into "row X changed from A to B" events and you have [CDC](cdc-outbox.html).
 
 :::goat The reframe worth having
 **The log is the database. The tables are a materialised view of it.**
 
-Once you see it this way, a lot of apparently separate machinery turns out to be the same machinery: replication is shipping the log, point-in-time recovery is replaying the log to a timestamp, CDC is decoding the log, and read replicas are the log applied elsewhere. Kafka is the same idea promoted to a product.
+A materialised view is a result computed from some source data and stored. Here the source is the log: if you lost every table but kept the full log, you could replay it from the start and rebuild every table exactly.
+
+Once you see it this way, a lot of apparently separate machinery turns out to be the same machinery:
+
+- replication is shipping the log to another machine;
+- point-in-time recovery is replaying the log up to a chosen timestamp;
+- CDC is decoding the log into change events;
+- read replicas are the log applied somewhere else.
+
+Kafka is the same idea sold as a standalone product: an append-only log that any number of systems can read from.
 :::
 
 ## fsync, and everything that lies about it
@@ -113,15 +122,15 @@ Once you see it this way, a lot of apparently separate machinery turns out to be
    Benefit: throughput scales with batch size, not fsync latency.
 ```
 
-This is a **throughput-for-latency trade**, and it's the same shape as batching everywhere else in systems — right down to continuous batching on GPUs in the AI Infrastructure track. Under load the batches grow naturally, so the system gets *more* efficient exactly when it needs to.
+This is a **throughput-for-latency trade**, and it's the same shape as batching everywhere else in systems — right down to continuous batching on GPUs in the AI Infrastructure track. Under load, more transactions arrive during each window, so each batch is bigger and each fsync is shared by more commits — the system gets *more* efficient exactly when it needs to.
 
 :::trap Every layer in the stack has lied about fsync at some point
 - **Consumer SSDs** have historically acknowledged flushes while data sat in a volatile write cache. Enterprise drives have power-loss-protected caches (a capacitor) and are honest; consumer drives frequently are not.
-- **`fsync()` on Linux used to lose errors.** Before 4.13, if a writeback error occurred, the error was reported to *one* fsync caller and then the dirty page was marked clean. A subsequent fsync returned success on data that was never written. Postgres shipped a fix — "fsyncgate", 2018 — that now panics rather than retrying, because retrying is unsafe.
+- **`fsync()` on Linux used to lose errors.** Before 4.13, if the kernel failed to write a cached page to disk (a writeback error), it reported the error to *one* fsync caller and then marked the page "clean" — as if it had been saved. A second fsync then returned success, even though the data never reached the disk. Postgres had been retrying fsync on error, assuming the retry would try the write again; it wouldn't. The fix — "fsyncgate", 2018 — makes Postgres panic (crash and recover from the WAL) instead, because a retry can falsely report success.
 - **Virtualised and network storage** adds another cache layer with its own semantics.
 - **`fsync` on a file does not guarantee the directory entry.** Creating a file and fsyncing it can still leave the file absent after a crash unless you also fsync the parent directory.
 
-The practical takeaway: durability claims must be tested with actual power loss (or a fault-injecting block layer), not assumed from documentation.
+The practical takeaway: durability claims must be tested with actual power loss (or a fault-injecting block layer — a fake disk driver that deliberately drops or fails writes), not assumed from documentation.
 :::
 
 ## Torn writes and why checksums are mandatory
@@ -136,7 +145,7 @@ Three standard defences:
 | **Doublewrite buffer** | Write the page to a scratch area and fsync, then write it in place; recovery prefers the intact copy | MySQL/InnoDB |
 | **Copy-on-write** | Never overwrite a page; write a new one and atomically swap a pointer | ZFS, LMDB, SQLite WAL mode |
 
-All three cost write amplification. Copy-on-write avoids the torn-write problem entirely by construction, which is why it keeps reappearing in modern designs — but it trades the problem for fragmentation and garbage collection.
+All three cost write amplification. Copy-on-write avoids the torn-write problem entirely by construction, which is why it keeps reappearing in modern designs. The price: every update leaves the old copy of the page behind, so data gets scattered across the disk (fragmentation) and something has to find and reclaim the old copies later (garbage collection).
 
 **Independently: checksum every page.** Storage silently corrupts data — bit rot, misdirected writes where the drive writes correct data to the wrong location, firmware bugs. Without checksums, corruption is discovered when a query returns nonsense, and by then it has been faithfully replicated to every follower and every backup. With checksums, it's caught on read and can be repaired from a replica.
 
@@ -156,7 +165,7 @@ If the log grew forever, recovery would mean replaying everything since the data
    → the tuning knob is literally an RTO decision
 ```
 
-This is a direct, quantifiable trade between steady-state performance and [recovery time objective](../01-foundations/availability-slas.html) — one of the few places where an availability target maps onto a single config value. Most databases spread checkpoint writes over the interval to avoid the I/O storm.
+This is a direct, quantifiable trade between steady-state performance and [recovery time objective](../01-foundations/availability-slas.html) (RTO — how long you're allowed to be down after a failure). If your RTO is two minutes, checkpoints must be frequent enough that replaying the log never takes longer than that. It's one of the few places where an availability target maps onto a single config value. Most databases spread checkpoint writes over the interval to avoid the I/O storm.
 
 ## Durability across machines
 
@@ -169,12 +178,12 @@ Local fsync protects against power loss. It does nothing about the machine being
 | Sync replication | One follower's fsync | Nothing acknowledged | +1 RTT +1 fsync |
 | Quorum (majority) | Majority fsync | Nothing acknowledged | +1 RTT, tolerates a slow node |
 
-**Quorum is usually the right answer** at the cost of a cross-AZ round trip, because it doesn't stall on a single slow follower — the majority proceeds without the laggard. See [quorums](../03-distributed/quorums.html) and [replication](../02-building-blocks/replication.html).
+**Quorum is usually the right answer**, at the cost of a round trip to another availability zone (AZ — a separate datacenter in the same region). With three copies, a commit needs any two to confirm. If one follower is slow, the other two still form a majority, so commits don't wait for the laggard — unlike sync replication, which is stuck if its one chosen follower is slow. See [quorums](../03-distributed/quorums.html) and [replication](../02-building-blocks/replication.html).
 
 :::goat Say the number
 "With async replication, my RPO is the replication lag — call it a few seconds of acknowledged writes lost if I lose the primary. For the payments ledger that's unacceptable, so I'd use quorum commit across three AZs and accept about a millisecond of extra commit latency. For the analytics event stream, async is fine; losing two seconds of clickstream is not a real cost."
 
-Naming the RPO in seconds and tying it to the specific data is what separates a considered answer from "we use replication."
+RPO (recovery point objective) is how much recent, already-acknowledged data you can afford to lose in a failure. Naming the RPO in seconds and tying it to the specific data is what separates a considered answer from "we use replication."
 :::
 
 ## Exercise
@@ -188,7 +197,7 @@ A service writes an order to Postgres (async replica, `synchronous_commit = off`
 4. Now fix it: what's the smallest set of changes that makes "user saw 200" imply "the order exists"? What did it cost in latency?
 :::
 
-Reasoning to check against: (1) up to `wal_writer_delay` (default 200 ms) of committed transactions — acknowledged and gone. (2) Any messages the leader hadn't replicated; `acks=all` with `min.insync.replicas=2` is the fix. (3) Kafka publish succeeds, Postgres loses the commit, consumer processes an order with no row behind it — a dangling side effect. (4) `synchronous_commit = on` plus quorum replication, and publish via the [outbox pattern](cdc-outbox.html) inside the same transaction instead of a separate call. Cost: roughly one cross-AZ round trip on the commit path.
+Reasoning to check against: (1) Up to `wal_writer_delay` (default 200 ms) of committed transactions — the user was told they succeeded, and they're gone. (2) Any messages the leader hadn't yet copied to followers; `acks=all` with `min.insync.replicas=2` is the fix. (3) The Kafka publish succeeds, then power loss wipes the un-fsynced Postgres commit. The consumer reads the event and acts on an order (ships it, emails a receipt) that has no row in the database — a dangling side effect. (4) `synchronous_commit = on` plus quorum replication, and publish via the [outbox pattern](cdc-outbox.html) inside the same transaction instead of a separate call. Cost: roughly one cross-AZ round trip on the commit path.
 
 :::paper Sources
 *ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging* (Mohan et al., 1992) is the paper every WAL implementation descends from.

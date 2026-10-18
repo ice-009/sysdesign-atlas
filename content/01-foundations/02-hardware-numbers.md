@@ -48,7 +48,7 @@ You do not need to remember these. You need to remember **three anchors** and de
 ```
 1. A modern CPU core runs at roughly 3 GHz
    → one clock cycle ≈ 0.33 ns
-   → a core retires a few instructions per cycle
+   → a core finishes ("retires") a few instructions per cycle
 
 2. Light travels ~30 cm per nanosecond in vacuum,
    ~20 cm per nanosecond in fibre (refractive index ~1.5)
@@ -64,9 +64,9 @@ Everything else follows.
 
 **Why L1 is ~1 ns:** it's physically adjacent to the core, a few clock cycles away. There is no mystery — it's close, so it's fast.
 
-**Why DRAM is ~80 ns:** the memory controller has to select a row in a DRAM bank, wait for the sense amplifiers, and drive the result back across the bus. That's roughly 240 cycles. During a DRAM stall a modern out-of-order core will try to find other work, but there is only so much independent work available.
+**Why DRAM is ~80 ns:** the memory controller has to select a row in a DRAM bank, wait for the sense amplifiers, and drive the result back across the bus. That's roughly 240 cycles. While it waits, a modern core will look ahead for later instructions that don't need the missing data and run those early ("out-of-order" execution). But most code soon needs the value it's waiting for, so the core still ends up stalled.
 
-**Why a same-datacenter round trip is ~0.5 ms:** the fibre distance inside a datacentre is short, so cable length is not the cost — the cost is switching. Every hop through a switch adds queueing and serialisation. Two to four hops each way, plus kernel network stack traversal on both ends, lands you around half a millisecond.
+**Why a same-datacenter round trip is ~0.5 ms:** the fibre distance inside a datacentre is short, so cable length is not the cost — the cost is switching. Every hop through a switch adds queueing (waiting behind other packets) and serialisation (the time to push the packet's bits onto the next cable). Two to four hops each way, plus the operating system's networking code on both machines handling the packet, lands you around half a millisecond.
 
 **Why cross-continent is ~70 ms:** New York to London is about 5,500 km of fibre. At 20 cm/ns that's 27 ms one way, 55 ms round trip — and real routes are not straight lines, so 70–80 ms is typical. **No amount of engineering will fix this.** It is the speed of light in glass.
 
@@ -103,7 +103,7 @@ If an L1 reference took **1 second**, then:
 - a spinning disk seek would take **2 months**
 - a cross-continent round trip would take **2.2 years**
 
-This is why "just add a cache" is the most reliable optimisation in systems work, and why a design that crosses regions on the critical path is usually a design that has already lost.
+This is why "just add a cache" is the most reliable optimisation in systems work, and why a design where the user's request has to wait for a call to another region is usually a design that has already lost — that one call costs years on this scale.
 :::
 
 ## Sequential versus random is the other big gap
@@ -130,18 +130,18 @@ One more unit before the diagram: **IOPS** is input/output operations per second
 
 **Two reasons this matters far beyond disks:**
 
-1. **It is why B-trees and LSM trees exist.** Both are designs for turning random writes into sequential ones. See [storage engines](../04-data/storage-engines.html) — the entire field of storage engineering is a response to this one asymmetry.
-2. **It applies to memory too.** DRAM reads happen in 64-byte cache lines. Reading one byte costs the same as reading 64. An array walked in order is prefetched by the hardware and runs near memory bandwidth; a linked list chased through scattered addresses pays a full miss per node. The same data structure can be 10× apart in speed depending purely on layout.
+1. **It is why B-trees and LSM trees exist.** These are the two main ways databases organise data on disk, and both are designs for turning random writes into sequential ones. See [storage engines](../04-data/storage-engines.html) — the entire field of storage engineering is a response to this one asymmetry.
+2. **It applies to memory too.** DRAM reads happen in 64-byte cache lines. Reading one byte costs the same as reading 64. When you walk an array in order, the hardware spots the pattern and fetches the next lines before you ask (*prefetching*), so you run at full memory speed. A linked list is different: each node can sit anywhere in memory, and you only learn where the next one is after reading the current one. So every node costs a full ~80 ns trip to DRAM. The same data structure can be 10× apart in speed depending purely on layout.
 
 :::trap "Memory is random access, so layout doesn't matter"
 The name is a historical artifact. DRAM is *addressable* at random, but not *fast* at random. Row activation, cache lines, and hardware prefetching all reward locality.
 
-This is why a columnar layout can beat a row layout by an order of magnitude on an analytical scan ([OLAP & columnar](../04-data/olap-columnar.html)), and why an array of structs and a struct of arrays perform completely differently on identical data.
+This is why a columnar layout can beat a row layout by an order of magnitude on an analytical scan ([OLAP & columnar](../04-data/olap-columnar.html)), and why an array of structs and a struct of arrays perform completely differently on identical data. For example, to sum every user's age, a list of `{name, email, age}` records drags names and emails through the cache too; a separate array holding only ages packs sixteen 4-byte ages into each 64-byte line, so every byte fetched is one you use.
 :::
 
 ## Bandwidth, and where it caps out
 
-Latency tells you how long one operation takes. **Bandwidth tells you how many you can have in flight.** Systems usually die of bandwidth, not latency.
+Latency tells you how long one operation takes. **Bandwidth tells you how much data can move per second** — and so how many operations you can keep going at once. Systems usually die of bandwidth, not latency: each request is fast enough, but there are too many bytes to move in total.
 
 | Path | Typical bandwidth |
 |---|---|
@@ -154,9 +154,9 @@ Latency tells you how long one operation takes. **Bandwidth tells you how many y
 
 Two things fall out of this table.
 
-**Egress is the narrowest pipe in most products.** A service that comfortably reads 5 GB/s from local NVMe may only be able to ship 3 GB/s to the network and far less to actual users. Bytes-on-the-wire is usually the real constraint — which is why compression, pagination, and field selection matter more than they look.
+**Egress is the narrowest pipe in most products.** A service that comfortably reads 5 GB/s from local NVMe may only be able to ship 3 GB/s to the network and far less to actual users. Bytes-on-the-wire is usually the real constraint — which is why compression, pagination (sending results a page at a time), and returning only the fields the client asked for matter more than they look.
 
-**GPU work inverts the usual intuition.** GPU memory (HBM — the very fast memory stacked next to the chip) runs at 2–8 TB/s, but producing a single word from a language model has to pull *every weight in the model* across that bus. The AI Foundations track works this out in detail; the binding constraint there turns out to be exactly this table applied to different hardware.
+**GPU work inverts the usual intuition.** You'd expect a GPU to be limited by how fast it can calculate. But to produce a single word, a language model has to read *every weight in the model* — often tens of gigabytes — out of GPU memory. GPU memory (HBM — the very fast memory stacked next to the chip) runs at 2–8 TB/s, and even that is the bottleneck: the arithmetic finishes long before the data arrives. The AI Foundations track works this out in detail, using the same bandwidth reasoning as this table, just with different hardware.
 
 ## Failure rates belong in this table too
 

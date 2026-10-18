@@ -100,6 +100,8 @@ Two abbreviations used throughout: **QPS** is queries per second, and **DAU** is
    → halving MTTR is usually far cheaper than halving failures
 ```
 
+**MTBF** is mean time between failures; **MTTR** is mean time to repair (how long each outage lasts).
+
 ## Decision tables
 
 ### Database
@@ -126,7 +128,7 @@ Two abbreviations used throughout: **QPS** is queries per second, and **DAU** is
 | Popular key expires, herd hits DB | Request coalescing, probabilistic early refresh, TTL jitter |
 | Requests for nonexistent keys | Cache negatives; Bloom filter |
 | Mass expiry / cache node loss | TTL jitter, replication, gradual warm-up |
-| One key saturates a node | Replicate key with suffixes; local in-process cache |
+| One key saturates a node | Store copies under suffixed names (`key#1`…`key#8`) and read a random one; local in-process cache |
 
 **Write strategy:** cache-aside by default. On write, **delete** the key rather than updating it. Every entry gets a TTL as a safety net.
 
@@ -185,17 +187,17 @@ Two abbreviations used throughout: **QPS** is queries per second, and **DAU** is
 | Multi-tenant SaaS | `tenant_id` |
 | Time series | `(metric_id, time_bucket)` |
 
-**Always pre-split into virtual shards** (e.g. 1,024) so growth is a directory update, not a rehash.
+**Always pre-split into virtual shards** (e.g. 1,024 logical shards spread over a few machines). Adding a machine then means moving some whole virtual shards and updating the lookup table of which machine holds which — not rehashing and moving every key.
 
 ## Resilience checklist
 
 Every remote call needs all four:
-1. **Timeout** (with deadline propagation)
-2. **Retry** — exponential backoff **+ jitter**, at one layer only, with a budget
+1. **Timeout** (with deadline propagation — pass the remaining time budget downstream so later calls don't keep working on a request the caller has already abandoned)
+2. **Retry** — exponential backoff **+ jitter**, at one layer only (retries stacked at every layer multiply), with a budget (e.g. retries capped at 10% of traffic)
 3. **Circuit breaker** with a fallback
 4. **Idempotency key** for anything that mutates
 
-Plus: bounded queues everywhere, bulkheads per dependency, load shedding by priority, 60–70% target utilization.
+Plus: bounded queues everywhere, bulkheads per dependency (a separate connection or thread pool for each, so one slow dependency can't use up all of them), load shedding by priority, 60–70% target utilization.
 
 ## Phrases that score
 
@@ -211,7 +213,7 @@ Plus: bounded queues everywhere, bulkheads per dependency, load shedding by prio
 
 > "Under overload I'd shed low-priority traffic rather than queue everything."
 
-> "This is eventually consistent, which is fine here because — but the user's own writes need read-your-writes."
+> "This is eventually consistent, which is fine here because [reason] — but the user's own writes need read-your-writes."
 
 ## The 60-second pre-interview reset
 

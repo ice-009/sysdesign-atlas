@@ -70,7 +70,9 @@ Above one machine's memory, the index must be partitioned. There are two ways, a
    P(all 16 under 20 ms) = 0.99^16 = 0.85
 
    → 15% of queries exceed 20 ms.
-     Your effective p99 is roughly the shards' p99.7.
+     Your effective p99 is roughly the shards' p99.7:
+     each shard's rare slow moments, far past its own
+     p99, now decide the whole query's tail.
 
    With 64 shards:  0.99^64 = 0.53
      → nearly half your queries hit a slow shard.
@@ -97,7 +99,8 @@ Replication for vector indexes has a property that changes the design: **the ind
    ✓ fast — file copy                ✓ no large file transfer
    ✓ replicas are bit-identical      ✗ N× the build compute
    ✗ 50-200 GB per copy              ✗ replicas may differ slightly
-   ✗ must rebuild-then-redistribute    (HNSW build is order-dependent)
+   ✗ must rebuild-then-redistribute    (HNSW build is order-dependent:
+                                        insert order changes the graph)
 
    → build-once-and-copy is almost always right.
      Treat the index as an immutable artifact, exactly like
@@ -120,7 +123,7 @@ Most approximate-nearest-neighbour indexes are built assuming the data mostly si
      │  Delta index (mutable)  │   ~500K recent, in memory
      └─────────────────────────┘
      ┌─────────────────────────┐
-     │  Tombstone set          │   deleted IDs, a bitmap or Bloom
+     │  Tombstone set          │   deleted IDs, a bitmap or Bloom filter
      └─────────────────────────┘
 
    Query: search BOTH indexes, merge, drop tombstoned IDs
@@ -128,11 +131,11 @@ Most approximate-nearest-neighbour indexes are built assuming the data mostly si
           rebuild in the background, swap atomically
 ```
 
-This is exactly the [LSM tree](../04-data/storage-engines.html) design, and for the same reason: writes go somewhere cheap and sequential, reads pay a small merge cost, and compaction happens off the critical path.
+This is exactly the [LSM tree](../04-data/storage-engines.html) design, and for the same reason. Writes go somewhere cheap (the small delta, not the big graph). Reads pay a small extra cost to search two indexes and combine the results. And the expensive merge — **compaction** — runs in the background, so no user request ever waits on it.
 
 **Deletion is the awkward operation.** You cannot cleanly remove a node from an HNSW graph without damaging connectivity, so deleted vectors are tombstoned and filtered at query time. Over time the index fills with dead nodes: recall degrades (the graph routes through nodes that get discarded) and memory is wasted. The trigger for a rebuild is usually a tombstone ratio — commonly 10–20%.
 
-**Freshness is a real requirement to negotiate.** "New documents searchable within 5 minutes" costs far less than "within 1 second." The delta index handles seconds if it's small; sub-second requires writing to the delta synchronously on the ingest path, which couples your write latency to index maintenance.
+**Freshness is a real requirement to negotiate.** "New documents searchable within 5 minutes" costs far less than "within 1 second." The delta index handles seconds if it's small; sub-second requires writing to the delta synchronously on the ingest path — the "save document" call doesn't return until the vector is indexed. That couples your write latency to index maintenance: when the index is slow, every save is slow.
 
 :::trap The dual-write problem will bite you
 Document goes to Postgres. Embedding goes to the vector store. Two writes, no transaction.
@@ -148,7 +151,7 @@ Document goes to Postgres. Embedding goes to the vector store. Two writes, no tr
 
 Or in reverse: delete from Postgres succeeds, delete from the vector store fails, and now search returns a document that no longer exists — often a data-access-control problem, not just a bug.
 
-The fix is the [outbox pattern](../04-data/cdc-outbox.html): write the document and an "embed me" outbox row in one transaction, then have a worker consume the outbox and update the index idempotently. Reconciliation jobs that compare the two stores are also worth running — they will find drift.
+The fix is the [outbox pattern](../04-data/cdc-outbox.html): write the document and an "embed me" outbox row in one transaction, then have a worker consume the outbox and update the index idempotently — so processing the same row twice (after a retry, say) leaves the index exactly as processing it once would. Reconciliation jobs that compare the two stores are also worth running — they will find drift.
 :::
 
 ## Multi-tenancy
@@ -161,7 +164,7 @@ Three models, with a real security dimension:
 | **Namespace per tenant, shared cluster** | Good | Medium | Common default; overhead per namespace limits tenant count |
 | **Index per tenant** | Strong | Highest | Right for large or regulated tenants |
 
-The shared-index model deserves caution: the filter is now the only thing preventing cross-tenant data exposure, and post-filtering strategies that over-fetch and then discard are doing the filtering *after* the data has left the index. Test this path explicitly, and prefer pre-filtering or partitioning where tenant data is sensitive.
+The shared-index model deserves caution: the filter is now the only thing preventing cross-tenant data exposure, and post-filtering strategies that over-fetch and then discard are doing the filtering *after* the data has left the index. The over-fetched candidates include other tenants' documents, and only that discard step keeps them out of the response — one bug there and they leak. Test this path explicitly, and prefer pre-filtering or partitioning where tenant data is sensitive.
 
 Most products end up hybrid — shared namespaces for the long tail of small tenants, dedicated indexes for large or regulated ones.
 
@@ -171,11 +174,11 @@ Most products end up hybrid — shared namespaces for the long tail of small ten
 |---|---|
 | **Recall@k against a golden set** | The only real quality signal; run it continuously, not once |
 | **p50/p99 query latency, per shard** | Identifies the slow shard dragging your tail |
-| **Index size and memory headroom** | Rebuilds need double; OOM at rebuild is a classic outage |
+| **Index size and memory headroom** | Rebuilds need double; running out of memory (OOM) mid-rebuild is a classic outage |
 | **Tombstone ratio** | Triggers rebuild before recall degrades |
 | **Delta index size** | If it grows unboundedly, merges aren't keeping up |
 | **Indexing lag** | Time from document write to searchable |
-| **Filter selectivity distribution** | A change here silently changes recall |
+| **Filter selectivity distribution** | A change here silently changes recall — an over-fetch tuned for filters passing 20% returns too few results when they start passing 2% |
 
 **Recall monitoring is the one teams skip.** Latency is easy to see and recall is invisible — an index can quietly return worse results for months. Maintain a fixed set of queries with known-correct answers, run them against production continuously, and alert on recall drift. Without it you have no idea whether your retrieval is working.
 

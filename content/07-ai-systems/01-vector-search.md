@@ -89,7 +89,7 @@ The structure is a skip list generalised to metric space: sparse upper layers fo
 That last one is genuinely useful — a graceful degradation lever that most systems don't realise they have. It's the same instinct as reducing image quality under load rather than dropping requests.
 :::
 
-**HNSW's weaknesses**, which matter in practice: memory is high (the graph is roughly `M × 2 × 4` bytes per node on top of the vectors); build time is long; and deletion is awkward — you tombstone nodes and the graph slowly degrades until you rebuild.
+**HNSW's weaknesses**, which matter in practice: memory is high (the graph is roughly `M × 2 × 4` bytes per node on top of the vectors); build time is long; and deletion is awkward. You can't simply cut a node out, because other nodes' search paths run through it. Instead you **tombstone** it — mark it "deleted, skip in results" while leaving it in the graph — and as tombstones pile up, searches waste hops on dead nodes and recall slowly degrades until you rebuild.
 
 ## IVF and product quantization
 
@@ -147,7 +147,7 @@ The other major family, and the one that scales to memory-constrained deployment
 | **HNSW** | 1.5–2× | Slow | Very fast | 0.95–0.99 | The default up to ~100M in RAM |
 | **IVF-Flat** | ~1× | Medium | Fast | 0.90–0.98 | Large, memory available |
 | **IVF-PQ** | 0.03–0.1× | Medium | Fast | 0.85–0.95 | Billion-scale, memory-constrained |
-| **ScaNN** | ~0.2× | Medium | Very fast | 0.93–0.98 | Anisotropic quantization; strong on MIPS |
+| **ScaNN** | ~0.2× | Medium | Very fast | 0.93–0.98 | Anisotropic quantization; strong on MIPS (dot-product search, see below) |
 | **DiskANN** | Small RAM + SSD | Slow | Medium | 0.94–0.98 | Billion-scale on one machine |
 
 **DiskANN deserves a mention** because it changes the cost structure: keep compressed vectors in RAM for navigation and the full graph on SSD, fetching only the nodes actually visited. A billion vectors on one machine with a few hundred gigabytes of SSD — a completely different infrastructure bill from a distributed in-memory index.
@@ -163,8 +163,9 @@ The part that breaks most naive designs. Real queries aren't "find similar docum
      apply the predicate, then brute-force the survivors
      ✓ exact, correct
      ✗ if 2% survive, that's still 2M vectors to scan
-     ✗ the ANN index is useless — you can't traverse a
-       graph restricted to an arbitrary subset
+     ✗ the ANN index is useless — the graph's links run
+       through filtered-out nodes too, so you can't walk
+       it using only the survivors
 
    POST-FILTER — search first, then filter
      get top 1,000 by similarity, drop those failing the predicate
@@ -185,7 +186,7 @@ The part that breaks most naive designs. Real queries aren't "find similar docum
 :::goat State the selectivity, then choose
 The right strategy is determined by **how selective the filter is**, and this is a computable decision rather than a preference:
 
-- **Filter passes >10%** of the corpus → post-filter with an over-fetch multiplier. Fetch `k / selectivity × safety`.
+- **Filter passes >10%** of the corpus → post-filter with an over-fetch multiplier. Fetch `k / selectivity × safety`, so enough candidates survive the filter. Example: you want k = 10 and 20% of documents pass, so fetch 10 / 0.2 = 50, times a safety factor of 2 → 100 candidates, expecting about 20 to survive.
 - **Filter passes <1%** → pre-filter and brute-force. The surviving set is small enough.
 - **In between, or unpredictable** → filtered search with the index, and monitor recall.
 - **A small set of known, high-cardinality filters** (tenant ID, language) → **partition the index by them.** A separate index per tenant makes the filter free, and it also solves multi-tenant isolation. This is by far the best option when it applies.
@@ -197,17 +198,17 @@ Naming the selectivity number is what turns this from a vague tradeoff into a de
 
 Cosine, dot product, and Euclidean, as in [embeddings](../05-ai-foundations/embeddings.html). For normalised vectors they rank identically.
 
-The edge case: **maximum inner product search (MIPS) is not the same problem as nearest neighbour.** With unnormalised vectors, the highest dot product may be far away in Euclidean distance — a large-magnitude vector at a wide angle can beat a close one. Graph-based indexes assume the triangle inequality holds, which it doesn't for inner product, so HNSW on unnormalised vectors can silently lose recall.
+The edge case: **maximum inner product search (MIPS) is not the same problem as nearest neighbour.** With unnormalised vectors, the highest dot product may be far away in Euclidean distance — a large-magnitude vector at a wide angle can beat a close one. Graph-based indexes assume the **triangle inequality** — "if A is near B and B is near C, then A is near C" — because that's what makes walking from neighbour to neighbour lead you toward the answer. Inner product doesn't obey it, so HNSW on unnormalised vectors can walk away from the best result and silently lose recall.
 
-The fixes: normalise and use cosine (usual answer), or use an index built for MIPS (ScaNN). If your recommendation system deliberately encodes popularity in the magnitude, you need the second.
+The fixes: normalise and use cosine (usual answer), or use an index built for MIPS (ScaNN). If your recommendation system deliberately encodes popularity in the magnitude — popular items get longer vectors so they score higher — you need the second, because normalising would erase that signal.
 
 ## Operations
 
 **Building costs real time.** HNSW on 100M × 768-dim vectors is hours on a large machine. Plan for it; parallelise across shards; and never make it part of a request path.
 
-**Updates are the awkward part.** HNSW handles insertion well and deletion badly — tombstones accumulate and recall degrades. The standard pattern is a large immutable base index plus a small in-memory delta index, searched together and merged periodically. Exactly the [LSM tree](../04-data/storage-engines.html) pattern, applied to vectors.
+**Updates are the awkward part.** HNSW handles insertion well and deletion badly — tombstones accumulate and recall degrades. The standard pattern is a large immutable base index plus a small in-memory **delta index** that holds only recent changes. Every query searches both and combines the results, and the delta is merged into a fresh base periodically. Exactly the [LSM tree](../04-data/storage-engines.html) pattern, applied to vectors.
 
-**Memory is the binding cost.** Compute the full budget — vectors, graph overhead, metadata, and *double it* for the rebuild window when both indexes are live. That last term is the one people forget until the rebuild OOMs.
+**Memory is the binding cost.** Compute the full budget — vectors, graph overhead, metadata, and *double it* for the rebuild window, because the old index keeps serving queries while the new one is built, so both sit in memory at once. That last term is the one people forget until the rebuild runs out of memory and crashes.
 
 :::exercise Choose and size an index
 50M documents, 1,024-dim embeddings. Queries filter by `tenant_id` (500 tenants, roughly uniform) and `language` (80% English). Target: 20 ms p99, recall ≥ 0.95, 500 QPS.

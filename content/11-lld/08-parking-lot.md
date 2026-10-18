@@ -19,7 +19,7 @@ If you rehearse one LLD problem, rehearse this one. It comes up constantly, and 
 :::interview What's really being tested
 Whether you can break a problem into parts. There's no clever algorithm and no scale to reason about. They're watching whether your classes have clear jobs, whether you spot the things that vary, and whether you handle two cars racing for the last space.
 
-Get to a working design by minute 25. The extensions decide the round.
+Get to a working design by minute 25. The extensions — the "now add X" follow-ups that test whether your design bends without breaking — decide the round.
 :::
 
 ## 1 · Requirements (0–5)
@@ -82,7 +82,7 @@ Map<String, Ticket> activeTickets;             // ticket id → ticket, O(1) at 
 Map<SpotSize, AtomicInteger> freeCounts;       // what the display boards read
 ```
 
-*"Allocation takes the first entry from the smallest suitable size — O(log n). Checkout is a map lookup — O(1). Nothing on the busy path walks the whole car park."*
+*"Allocation takes the first entry from the smallest suitable size — O(log n). Checkout is a map lookup — O(1). Neither of the operations that run for every car — parking and leaving — ever loops over all 2,000 spaces."*
 
 ## 4 · Interfaces and the service (17–27)
 
@@ -157,7 +157,7 @@ Taking a `Clock` instead of calling `Instant.now()` inside the class lets you te
 
 ## 5 · Walk it through (27–33)
 
-> "A compact car arrives at gate 2. `park` asks the allocator for a space; the nearest-to-entrance allocator takes the closest free `MEDIUM` spot — O(log n) — and returns spot 3-14. We flip its status from free to occupied in one atomic step; if another car got there first, we recurse and take the next one. We issue a ticket stamped with the current time, save it, and the display board counts down.
+> "A compact car arrives at gate 2. `park` asks the allocator for a space; the nearest-to-entrance allocator takes the closest free `MEDIUM` spot — O(log n) — and returns spot 3-14. We flip its status from free to occupied in one atomic step — the check and the change can't be split by another thread. If another car got there first, `park` simply calls itself again and takes the next free spot. We issue a ticket stamped with the current time, save it, and the display board counts down.
 >
 > Three hours later at the exit, `unpark` finds the ticket in O(1). Progressive pricing gives ₹20 + 2×₹10 = ₹40. The card processor charges it, the ticket closes, and the space goes back into the free set. If the payment fails, the ticket stays open and the space stays occupied — the car doesn't leave without paying."
 
@@ -168,13 +168,13 @@ Notice what that last sentence does: it settles the failure behaviour before any
 Rehearse these four. They're the ones that come up.
 
 **"Add electric vehicles with charging points."**
-> "A space gains a capability rather than a subclass: a `Set<Feature>` or a simple `hasCharger` flag, and a vehicle can require features. The allocator filters on that — a change inside one strategy. Charging cost is a wrapper around the existing pricing: `new ChargingSurcharge(hourlyPricing)`. Nothing existing gets edited."
+> "A space gains a capability rather than a subclass: a `Set<Feature>` or a simple `hasCharger` flag, and a vehicle can require features. The allocator filters on that — a change inside one strategy. Charging cost is a wrapper around the existing pricing — a decorator: `new ChargingSurcharge(hourlyPricing)` asks the hourly pricing for its fee, then adds the charging cost on top. Nothing existing gets edited."
 
 **"Add monthly passes and reserved spaces."**
 > "A `Subscription` class: plate, validity, optionally a reserved space. At entry the service checks for one first, and reserved spaces stay out of the general pool. A pass holder's pricing is a `SubscriptionPricing` that returns zero for covered time. The interesting question is what happens when someone else parks in a reserved space — I'd allow it and charge a penalty, since you can't physically stop them."
 
 **"Several entrances, and the boards must stay right."**
-> "Allocation already handles it — the allocator takes the entry gate. The boards become listeners: the service publishes `SpotOccupied` and `SpotReleased`, and each board updates its own counters. That keeps display logic out of the parking flow, and a mobile app is just one more listener."
+> "Allocation already handles it — the allocator takes the entry gate. The boards become listeners (the observer pattern): the service announces `SpotOccupied` and `SpotReleased` events, and each board updates its own counters when it hears one. That keeps display logic out of the parking flow, and a mobile app is just one more listener."
 
 **"Now it runs on five servers."**
 > "In-memory atomics stop working, because each server has its own copy. Occupancy moves into shared storage: `UPDATE spots SET status='OCCUPIED', ticket_id=? WHERE id=? AND status='FREE'`, then check how many rows changed — the same compare-and-set, one layer down. The free-space index becomes a query or a Redis sorted set per size. That's the only part that changes; the strategies and the classes don't."
@@ -191,7 +191,7 @@ class ParkingSpot {
 }
 ```
 
-*"No lock on the whole car park — that would let one car in at a time. The atomic swap means exactly one of several racing cars wins a given space, and the losers simply take the next one. The set of free spaces needs to be a concurrent collection, so `ConcurrentSkipListSet` per size."* More in [Threads and races](concurrency-in-lld.html).
+*"No lock on the whole car park — that would let one car in at a time. The atomic swap means exactly one of several racing cars wins a given space, and the losers simply take the next one. The set of free spaces is also shared, so it must be safe for many threads too: `ConcurrentSkipListSet` per size, which is the thread-safe equivalent of a sorted `TreeSet`."* More in [Threads and races](concurrency-in-lld.html).
 
 ## The class diagram, compressed
 

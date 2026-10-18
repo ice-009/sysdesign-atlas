@@ -16,7 +16,7 @@ unlocks: Treating the context window as a budget to allocate rather than a box t
 
 ## The framing
 
-Everything a model knows about the current request arrives through the context window. Deciding what goes in it — and in what order — is a resource-allocation problem with three simultaneous constraints:
+Everything a model knows about the current request arrives through the context window. Deciding what goes in it — and in what order — is a resource-allocation problem with four simultaneous constraints:
 
 ```diagram
    CAPACITY   the window is finite, and effective capacity
@@ -78,7 +78,8 @@ From [KV cache management](../06-ai-infrastructure/kv-cache-management.html): a 
    At uncached input pricing versus cached (typically ~10× cheaper),
    this is a large fraction of the bill for a chat product.
 
-   And TTFT improves by the prefill time for 3,500 tokens —
+   And TTFT (time to first token) improves by the prefill
+   time for 3,500 tokens —
    roughly 200 ms on a 70B model.
 
    → One reordering. No quality change. Substantial cost and
@@ -101,7 +102,7 @@ History grows every turn, and remember that the whole of it is re-sent on every 
 | **Retrieval over history** | Store turns, retrieve relevant ones | Best for long sessions with topic jumps |
 
 :::goat Compaction breaks the prefix cache, and there's a way around it
-Every strategy except "full history" **rewrites the prefix**. Replace turns 1–10 with a summary and every cached block after the system prompt is invalidated — so the turn where you compact is dramatically more expensive than the ones around it.
+Every strategy except "full history" **rewrites the prefix**. Replace turns 1–10 with a summary and every cached block after the system prompt is invalidated, because from the summary onward the text no longer matches what was cached byte for byte. So the turn where you compact is dramatically more expensive than the ones around it — it re-prefills the whole conversation from scratch.
 
 Two mitigations:
 
@@ -136,8 +137,8 @@ The interesting layer is long-term memory, and it's mostly an extraction and ret
 
 The hard parts are not the storage:
 
-- **Contradiction.** "I use Python" then later "I've switched to Go." You need supersession, not accumulation — timestamped facts where newer wins for the same slot, rather than both sitting in the context confusing the model.
-- **Decay.** A preference from two years ago is probably stale. Time-weight retrieval, or expire.
+- **Contradiction.** "I use Python" then later "I've switched to Go." You need supersession (the new fact replaces the old one), not accumulation (both are kept). Store each fact under a named slot — say `primary_language` — with a timestamp, so the newer value wins, rather than both facts sitting in the context confusing the model.
+- **Decay.** A preference from two years ago is probably stale. Time-weight retrieval (rank older memories lower), or expire them (delete after a set period).
 - **Over-extraction.** Storing everything means retrieving noise. Extract sparingly and prefer precision.
 - **User control.** People must be able to see and delete what's remembered. This is a product requirement and increasingly a legal one, and it's much easier if memories are discrete records rather than an opaque embedding blob.
 

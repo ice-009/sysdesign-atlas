@@ -124,7 +124,7 @@ A generic database stores each sample as a row with a timestamp column and a val
                                       ↑ mostly zero, so 1–2 bits each
 ```
 
-**Values change little between neighbours.** A gauge at 63.2, 63.2, 63.4, 63.4. XOR each value with the previous one and the result is mostly zero bits; store only the bits that changed. (This combination was described in Facebook's *Gorilla* paper and is what most time-series databases now use.)
+**Values change little between neighbours.** A gauge at 63.2, 63.2, 63.4, 63.4. XOR each value with the previous one — compare their bits one by one, giving 1 where they differ and 0 where they match. Since neighbouring values are similar, the result is mostly zero bits, so you store only the short run of bits that changed. (This combination was described in Facebook's *Gorilla* paper and is what most time-series databases now use.)
 
 Together they get a 16-byte sample down to roughly **1.3–1.5 bytes**. That's the 10× from the estimate.
 
@@ -183,7 +183,7 @@ An average of averages is wrong, and an average hides the spike you were looking
    a write succeeds when 2 of 3 acknowledge      (a quorum)
 ```
 
-Hashing by the *whole series identity* spreads load evenly. Hashing by service would put all of a huge service's series on one machine. Queries for one service then fan out to many ingesters and merge — fine, because queries are rare compared with writes.
+Hashing by the *whole series identity* spreads load evenly. Hashing by service would put all of a huge service's series on one machine. The price is that a query for one service must then ask many ingesters and merge their answers — fine, because queries are rare compared with writes.
 
 Each team (or tenant) gets limits: maximum active series, samples per second, and series per query. Limits aren't bureaucracy — they're what stops one team's mistake from becoming everyone's outage.
 

@@ -30,7 +30,11 @@ Standard observability answers: is it up, is it fast, is it erroring. All three 
      conventional monitoring has no view of at all.
 ```
 
-You need three layers: the serving layer (familiar shapes, unfamiliar units), the request layer (tracing across many model calls), and the quality layer (the genuinely hard one).
+You need three layers:
+
+- **the serving layer** — the same kinds of latency and throughput metrics you already know, but counted in tokens rather than requests;
+- **the request layer** — tracing one user action across the many model calls it triggers;
+- **the quality layer** — whether the answers are actually any good, the genuinely hard one.
 
 ## Layer 1 — serving metrics
 
@@ -92,7 +96,7 @@ Every span should carry: model and version, input tokens split into cached and u
 
 ## Layer 3 — quality
 
-The hard part. There is no exception when a model gives a bad answer.
+The hard part. There is no exception when a model gives a bad answer, and usually no **ground truth** — a known correct answer to compare it against. So you watch indirect signals instead.
 
 **Proxy signals — cheap, fast, high volume:**
 
@@ -111,7 +115,7 @@ The hard part. There is no exception when a model gives a bad answer.
 - **Explicit feedback** (thumbs). Sparse — typically 1–5% of users respond — and biased toward extremes, but unambiguous when you get it.
 - **Implicit feedback.** Did they copy the code? Accept the suggestion? Continue the conversation? Often far more informative than thumbs, and available on every interaction.
 - **Task success.** Did the ticket get resolved, the test pass, the purchase complete? This is the real metric and it lags by hours or days.
-- **LLM-as-judge on a live sample.** Score a percentage of production traffic with a model. Fast and scalable; needs its own validation against human labels, or you're monitoring a proxy for a proxy. Covered in [evaluation systems](../07-ai-systems/evaluation-systems.html).
+- **LLM-as-judge on a live sample.** Score a percentage of production traffic with a model. Fast and scalable, but it needs its own validation against human labels. The judge's score is already only an estimate of quality; if you never check the judge against humans, you can't tell whether a change in its score reflects your model or the judge's own blind spots. Covered in [evaluation systems](../07-ai-systems/evaluation-systems.html).
 
 :::goat Build the quality dashboard before you need it
 The failure pattern is consistent: quality monitoring gets built after the first bad incident, in a hurry, and by then you have no baseline to compare against. "Is 94% tool-call validity bad?" is unanswerable without knowing it was 98% last month.
@@ -141,7 +145,7 @@ What you're looking for, specifically:
    · retry storms — invisible in request counts, obvious in tokens
 ```
 
-That third one is worth alerting on. Cache hit rate silently collapsing — because someone put a timestamp at the front of a prompt — can double your bill with no other symptom.
+That third one is worth alerting on. Prefix caching only reuses work when the start of a prompt is identical to one seen before, so the stable parts (system prompt, tool definitions) must come first. If someone puts a timestamp at the front of a prompt, every request now starts differently, nothing matches the cache, and the hit rate silently collapses. That can double your bill with no other symptom.
 
 ## Alerting
 
@@ -156,7 +160,7 @@ Not everything above deserves a page. A workable split:
 :::trap Alert on rates and distributions, not absolute counts
 "More than 100 refusals per hour" fires on a traffic spike and stays silent during a real regression at low traffic. Use **refusal rate**, and compare against a rolling baseline rather than a fixed threshold.
 
-The same applies to output length: a fixed "average length below 50 tokens" threshold breaks the moment your traffic mix changes. Alert on the *distribution shifting* relative to last week — a KS test or a simple percentile comparison — not on an absolute value.
+The same applies to output length: a fixed "average length below 50 tokens" threshold breaks the moment your traffic mix changes. Alert on the *distribution shifting* relative to last week — a KS (Kolmogorov–Smirnov) test, the standard statistical check for whether two distributions differ, or a simple percentile comparison — not on an absolute value.
 :::
 
 ## Exercise

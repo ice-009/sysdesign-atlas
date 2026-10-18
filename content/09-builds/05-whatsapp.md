@@ -78,7 +78,7 @@ Alice's message arrives at gateway G1. Bob's socket is on G17.
 
 **Registry for direct messages, pub/sub for groups.** Direct lookup is one hop and efficient; group delivery is naturally a broadcast to a channel every member's gateway subscribes to. Most large systems run both.
 
-**Stale entries are normal.** A gateway that receives a message for a user it no longer holds replies "not mine," and you fall back to offline delivery. Design for the registry lying rather than assuming it's authoritative.
+**Stale entries are normal.** Bob's phone may have dropped off G17 a few seconds ago, before his registry entry expired. A gateway that receives a message for a user it no longer holds replies "not mine," and you fall back to offline delivery (the message waits in storage until Bob reconnects). Treat the registry as a good guess about where someone is, not a guaranteed truth.
 
 ## Phase 3 — Never lose a message
 
@@ -99,9 +99,9 @@ Alice's message arrives at gateway G1. Bob's socket is on G17.
    per conversation. Server returns everything after it.
 ```
 
-This requires message IDs to be **monotonically ordered per conversation** — [Snowflake IDs](../building-blocks/unique-id-generation.html) give you that plus time-sortability. It also means the socket is a *fast path*, never the system of record.
+This requires message IDs to be **monotonically ordered per conversation** — each new message gets a higher ID than the one before, so "everything after ID X" is a well-defined question. [Snowflake IDs](../building-blocks/unique-id-generation.html) give you that, and they sort by time too. It also means the socket is only a *fast path*: it gets messages to online users quickly, but the database is the source of truth, and anything the socket misses is picked up by the next sync.
 
-**Dedupe on a client-generated ID.** Alice's client retries after a timeout; the server dedupes on `(sender_id, client_msg_id)` so a retry doesn't create a second message. The transport gives you nothing — [at-least-once plus idempotency](../distributed/idempotency.html) is what you build.
+**Dedupe on a client-generated ID.** Alice's client retries after a timeout — but maybe the first attempt actually succeeded and only the reply was lost. The client stamps each message with its own ID, and the server dedupes on `(sender_id, client_msg_id)`, so a retry doesn't create a second message. The network can't promise "exactly once" for you. What you build is [at-least-once plus idempotency](../distributed/idempotency.html): retry until you're sure it arrived, and make duplicates harmless.
 
 ## Phase 4 — Groups without write amplification
 
@@ -125,11 +125,11 @@ For very large groups, drop per-member delivery receipts — computing "delivere
 
 This is where connection-oriented systems actually break.
 
-**Deploys drop connections.** Drain gradually: stop accepting new connections, then close existing ones in **batches with jitter**. A naive rolling restart of 200 gateways creates a reconnection surge that knocks over the nodes still running.
+**Deploys drop connections.** Drain gradually: stop accepting new connections, then close existing ones in **batches with jitter** — small groups at a time, with a small random delay so the groups don't all reconnect at the same instant. A naive rolling restart of 200 gateways creates a reconnection surge that knocks over the nodes still running.
 
 **Reconnect storms** need jittered exponential backoff on the client. Without it, one gateway restart triggers a synchronized stampede that cascades.
 
-**Heartbeats** every 30s, drop after two misses. TCP holds half-open connections long after the peer is gone; without heartbeats your registry lies and your connection count drifts up with ghosts.
+**Heartbeats** every 30s, drop after two misses. When a phone loses signal it usually can't say goodbye, so the server's TCP connection stays "open" long after the phone is gone (a *half-open* connection). Without heartbeats, the registry keeps pointing at these dead connections, and your connection count creeps up with ghost users who aren't really there.
 
 **Backpressure:** bound the per-connection send buffer. On overflow, disconnect and let the client re-sync from history rather than consuming unbounded memory.
 

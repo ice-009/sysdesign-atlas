@@ -31,13 +31,13 @@ The first and second mean "safe to retry." The third means "retrying will duplic
 The classic list of assumptions that are false in distributed systems, and each one is a design constraint:
 
 1. **The network is reliable** → packets drop; every call needs retries and timeouts.
-2. **Latency is zero** → chatty designs are slow; batch and co-locate.
+2. **Latency is zero** → designs that make many small calls are slow; batch and co-locate.
 3. **Bandwidth is infinite** → payload size matters; paginate and compress.
 4. **The network is secure** → encrypt in transit, authenticate service-to-service.
-5. **Topology doesn't change** → nodes come and go; use service discovery, not hardcoded IPs.
-6. **There is one administrator** → config drifts; make deploys reproducible.
-7. **Transport cost is zero** → cross-AZ and egress bandwidth cost real money.
-8. **The network is homogeneous** → MTUs, protocols, and latencies differ across paths.
+5. **Topology doesn't change** → nodes come and go; use service discovery (a registry where services look up each other's current addresses), not hardcoded IPs.
+6. **There is one administrator** → many people change many machines, so their configuration slowly drifts apart; make deploys reproducible.
+7. **Transport cost is zero** → traffic between availability zones, and data leaving to the internet (egress), cost real money.
+8. **The network is homogeneous** → maximum packet sizes (MTUs), protocols, and latencies differ across paths.
 
 ## Gray failure — the worst kind
 
@@ -50,8 +50,8 @@ This is worse than a crash because **the system's failure detection actively wor
 Defenses:
 
 - **Deep health checks** that exercise real dependencies, not `return 200`. But keep them cheap and be careful — a deep check that fails when a *shared* dependency wobbles will remove your entire fleet at once.
-- **Health check the outcome, not the process.** Latency- and error-rate-based ejection (as service meshes do with outlier detection) catches gray failure that a liveness probe never will.
-- **Client-side awareness.** Load balancing on measured latency, and circuit breakers that trip per-endpoint.
+- **Health check the outcome, not the process.** Take a node out of rotation when its real latency or error rate is far worse than its peers' — *outlier detection*, built into service meshes (the proxy layer that carries traffic between services) and many load balancers. That catches gray failure that a liveness probe — a check that only asks "is the process running?" — never will.
+- **Client-side awareness.** Load balancing on measured latency, and a separate circuit breaker per endpoint, so one bad instance gets cut off without cutting off the healthy ones.
 - **Fail fast on your own degradation.** A node that knows its dependency is down should say so rather than hang.
 
 :::goat Bring up gray failure unprompted
@@ -82,10 +82,10 @@ The system doesn't degrade gracefully — it collapses in seconds, and it often 
 
 **Containment patterns:**
 
-- **[Load shedding](../03-distributed/backpressure.html)** — reject excess work fast, at the edge, before it consumes resources. A quick 429 costs almost nothing; a request that times out after 30 s has consumed a connection, a thread, and memory the whole time.
+- **[Load shedding](../03-distributed/backpressure.html)** — reject excess work fast, at the edge, before it consumes resources. A quick 429 ("Too Many Requests") costs almost nothing; a request that times out after 30 s has consumed a connection, a thread, and memory the whole time.
 - **Circuit breakers** — stop calling a failing dependency entirely for a cooldown, then probe with a trickle. Prevents you from being dragged down and gives the dependency room to recover.
-- **Bulkheads** — separate thread pools / connection pools per dependency, so one slow downstream can't consume every worker. Named after ship compartments for exactly the reason you'd guess.
-- **Capacity headroom** — run at 60–70%, not 95%, so losing a node doesn't push survivors past the knee.
+- **Bulkheads** — separate thread pools / connection pools per dependency, so one slow downstream can't consume every worker. Named after the sealed compartments in a ship's hull: a leak floods one compartment, not the whole ship.
+- **Capacity headroom** — run at 60–70%, not 95%, so losing a node doesn't push survivors past the knee — the utilisation point beyond which latency climbs steeply (see [queueing theory](queueing-theory.html)).
 - **Jittered exponential backoff** — see below.
 
 ## Retry storms and the jitter fix
@@ -100,25 +100,27 @@ Three things make retries safe:
 
 ```diagram
   no jitter:    delay = base × 2^attempt
-                → all clients retry at t = 1s, 2s, 4s, 8s  (thundering)
+                → all clients retry at t = 1s, 2s, 4s, 8s  (thundering herd)
 
   full jitter:  delay = random(0, base × 2^attempt)
                 → retries spread smoothly across the window
 ```
 
-**2. Retry budgets.** Cap retries as a *fraction of total traffic* — e.g. retries may never exceed 10% of requests. Under widespread failure, retries stop entirely rather than amplifying. This is far more robust than per-request retry limits, which still permit fleet-wide amplification.
+**2. Retry budgets.** Cap retries as a *fraction of total traffic* — e.g. retries may never exceed 10% of requests. Under widespread failure, retries stop entirely rather than amplifying. This is far more robust than per-request retry limits. "Up to 3 retries per request" still lets every failing request become 4 requests — so when *everything* is failing, total load quadruples across the whole fleet.
 
 **3. Don't retry at every layer.** If the client retries 3×, the gateway retries 3×, and the service retries 3× against the database, one user action becomes **27 database queries**. Retry at *one* layer — usually the one closest to the user that can still make a meaningful choice — and pass failures through elsewhere.
 
 :::trap The multiplication trap
-Layered retries are extremely common in real architectures and nearly invisible in diagrams. Ask yourself "what happens when the database gets slow?" — the answer "each layer retries, so load amplifies 27× and we make it worse, so retry only at the gateway with a budget" is the design. "We retry" is not."
+Layered retries are extremely common in real architectures and nearly invisible in diagrams. Ask yourself "what happens when the database gets slow?"
+
+A good answer: "each layer retries, so load on the database amplifies 27× and makes the slowdown worse — so we retry only at the gateway, with a budget." That is a design. "We retry" is not.
 :::
 
 ## Timeouts
 
 Every remote call needs one. A call without a timeout is a resource leak waiting for a bad day.
 
-**Choosing values:** set the timeout near the p99.9 of the *healthy* latency distribution. Too tight and you fail requests that would have succeeded, adding load through retries. Too loose and you hold resources through an outage.
+**Choosing values:** set the timeout near the p99.9 of the *healthy* latency distribution — the time within which 999 of every 1,000 requests finish when the system is working normally. Too tight and you fail requests that would have succeeded, adding load through retries. Too loose and you hold resources through an outage.
 
 **Deadline propagation** is the technique that separates good designs from naive ones. Rather than each service having an independent timeout, pass a *deadline* down the call chain:
 
@@ -137,7 +139,7 @@ Without deadline propagation, backends routinely complete expensive work for cal
 
 You can never *know* a remote node has failed; you can only observe that it hasn't responded. Timeout too short → you declare healthy nodes dead, causing needless failovers and possibly **split brain**, where two halves of a cluster each decide they're in charge and both accept writes. Timeout too long → real failures go undetected and users suffer.
 
-There's no correct answer, only a tradeoff. Adaptive detectors (phi accrual, used by Cassandra and Akka) improve on fixed thresholds by outputting a *suspicion level* based on the observed distribution of heartbeat intervals, letting callers pick their own confidence threshold. See [Gossip & Failure Detection](../03-distributed/gossip.html).
+There's no correct answer, only a tradeoff. Adaptive detectors (phi accrual, used by Cassandra and Akka) improve on a fixed rule like "no heartbeat for 5 s means dead". They learn how regularly each node's heartbeats normally arrive, then output a *suspicion level*: how unlikely the current silence would be if the node were healthy. Each caller picks its own threshold — a failover system might wait for high certainty, a load balancer might act on mild suspicion. See [Gossip & Failure Detection](../03-distributed/gossip.html).
 
 ## Designing for failure — the checklist
 

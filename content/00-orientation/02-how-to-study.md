@@ -15,7 +15,7 @@ unlocks: Getting durable understanding out of the rest of this atlas instead of 
 
 ## The problem with reading about systems
 
-You can read a well-written explanation of consistent hashing, follow every step, and close the tab convinced you understand it. Two weeks later, asked to design a cache tier, you will reach for `hash(key) % N` — because reading produced *familiarity*, and design requires *retrieval and application*.
+You can read a well-written explanation of consistent hashing, follow every step, and close the tab convinced you understand it. Two weeks later, asked to design a cache tier, you will reach for `hash(key) % N` — the naive approach that very explanation warned you against. Reading produced *familiarity* ("I recognise this"). Design requires *retrieval and application* — pulling the idea out of memory unprompted and using it.
 
 This is not a discipline problem. It's a well-documented property of how memory works: the fluency you feel while reading a clear explanation comes from the explanation, not from your own knowledge. The feeling of understanding is strongest exactly when the least learning is happening.
 
@@ -43,7 +43,7 @@ Three findings sit underneath the design of every page:
 
 **Retrieval beats review.** In a classic experiment (Roediger & Karpicke, 2006), students who read a passage and then *tested themselves* remembered far more a week later than students who read it again — even though the re-readers felt more confident. Pulling something out of memory is what strengthens it; looking at it again mostly doesn't.
 
-**Spacing beats massing.** The same total study time spread over days beats one long session, and the best gap grows with how long you need to remember: reviewing just as you're about to forget gives the most memory per minute spent. Cramming produces a good score tomorrow and very little next month.
+**Spacing beats massing.** The same total study time spread over days beats one long session (a "massed" one). The best gap between sessions grows with how long you need to remember: to remember for a week, review after a day or two; to remember for a year, the gaps can stretch to weeks. Reviewing just as you're about to forget gives the most memory per minute spent. Cramming produces a good score tomorrow and very little next month.
 
 **Guessing before learning helps — even when the guess is wrong.** Being asked a question *before* you read the answer improves memory for that material (Richland, Kornell & Kao, 2009; reviewed by Pan & Carpenter, 2023). A wrong guess opens a gap your brain wants closed, and reading then closes it.
 
@@ -96,7 +96,7 @@ Reading a page and checking yourself once is the start, not the end. Without rev
                                              you remember it)
 ```
 
-The scheduler is **FSRS**, an open-source algorithm whose memory model was fitted to hundreds of millions of real flashcard reviews (Ye, Su & Cao, KDD 2022). For each card it tracks how stable your memory is and how hard the card is for you, predicts the chance you'd recall it today, and schedules the next review for when that chance falls to your target — 90% by default. Cards you know well quickly drift months apart; cards you keep missing stay close.
+The scheduler is **FSRS**, an open-source algorithm whose memory model was fitted to hundreds of millions of real flashcard reviews (Ye, Su & Cao, KDD 2022). For each card it tracks two things: how *stable* your memory of it is (how slowly you're forgetting it) and how *hard* the card is for you. From those it predicts the chance you'd recall the card today, and schedules the next review for the day that chance drops to your target — 90% by default. Cards you know well quickly drift months apart; cards you keep missing stay close.
 
 How to use it well:
 
@@ -172,6 +172,8 @@ For every case study and build: **spend twenty timeboxed minutes designing it yo
 
 Take one operation — "user posts a comment" — and follow it through every layer without skipping: DNS, TLS, the load balancer's choice, the connection pool, auth, the business logic, the database write (which index, when the WAL is fsynced, when the replica sees it), cache invalidation (before or after commit?), the response, the render.
 
+You don't need to know every term in that list yet — finding out is the point. (The *WAL* is the database's write-ahead log, a journal it writes before changing anything; *fsynced* means forced onto the physical disk so a crash can't lose it. A *replica* is a copy of the database that receives the change a moment later.)
+
 Every step where you'd say "and then it… gets saved" is a gap. The real questions surface on their own: if the client retries after a timeout, is the comment posted twice? If the replica is 200 ms behind, does the user see their own comment? That last one is [read-your-writes consistency](../01-foundations/consistency-models.html), and finding it by tracing is worth more than reading its definition.
 
 ### 4 · Be specifically wrong
@@ -185,13 +187,15 @@ Vague understanding hides behind vague statements. "We'd add caching to improve 
 | "Use a queue" | "A queue decouples the 200/s producer from the 50/s consumer, at the cost of ~30 s of lag at peak" |
 | "Shard the database" | "Shard by user_id — and the global 'top posts' query becomes a scatter-gather" |
 
+Don't worry if some right-hand terms are new (*p50* is the median request time; a *scatter-gather* query has to ask every shard and merge the answers). What matters is the shape: each one names a number or a consequence that someone could check and prove wrong.
+
 Some of the right-hand claims will turn out wrong. That's the mechanism: a claim precise enough to be wrong is one you can learn from.
 
 ## What order to read in
 
 The prerequisite graph handles ordering — follow the readiness banners. Two things it doesn't tell you:
 
-**Don't read a whole track before applying any of it.** After each Building Blocks page, look at a case study that uses it. The interleaving matters more than the sequence.
+**Don't read a whole track before applying any of it.** After each Building Blocks page, look at a case study that uses it. Alternating between learning a piece and seeing it used matters more than reading pages in the perfect order.
 
 **Revisit foundations after applying them.** [CAP](../01-foundations/cap-pacelc.html) read cold is a definition. Re-read after designing a multi-region system, it describes a problem you now recognise. The cards help here: when one keeps coming back wrong, re-read its page.
 

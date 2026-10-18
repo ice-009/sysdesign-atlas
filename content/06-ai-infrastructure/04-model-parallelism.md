@@ -16,7 +16,7 @@ unlocks: Designing the parallelism layout for a model too large for any single d
 
 ## Three ways to cut a model
 
-[Data parallelism](data-parallelism.html) splits the *batch*. When the model itself won't fit, you split the model — and there are three orthogonal axes to split along.
+[Data parallelism](data-parallelism.html) splits the *batch*. When the model itself won't fit, you split the model — and there are three orthogonal axes to split along. "Orthogonal" means independent: you can use any one alone, or combine them, as later sections show.
 
 ```diagram
    A transformer layer's weight matrix, and the batch flowing through it:
@@ -57,7 +57,8 @@ Split the weight matrices themselves. The clever part is choosing splits so that
 
    → ONE all-reduce for the whole FFN block, not two.
      Attention splits the same way, by head:
-     each GPU owns whole heads, then one all-reduce after W_o.
+     each GPU owns whole heads, then one all-reduce after W_o
+     (the output matrix that recombines the heads).
 
    Total: 2 all-reduces per transformer layer
           (one after attention, one after FFN)
@@ -83,9 +84,9 @@ Split the weight matrices themselves. The clever part is choosing splits so that
 ```
 :::
 
-The real limit is the **NVLink domain**, not the box. On rack-scale systems where 72 GPUs share one NVLink fabric, tensor and expert parallelism can stretch well beyond 8 — the rule is unchanged, only the size of the fast tier moved.
+The real limit is the **NVLink domain** — the group of GPUs directly joined by NVLink — not the physical server box. On rack-scale systems where 72 GPUs share one NVLink fabric, tensor and expert parallelism can stretch well beyond 8. The rule is unchanged; only the size of the fast tier moved.
 
-**The upside is unique: tensor parallelism reduces single-request latency.** Every other form of parallelism buys throughput. TP splits the *work for one token* across GPUs, so each reads only its slice of the weights — which is exactly what [decode latency](../05-ai-foundations/inference-arithmetic.html) depends on. This makes it the primary tool for inference latency, not just for fitting large models.
+**The upside is unique: tensor parallelism reduces single-request latency.** Every other form of parallelism buys throughput — more requests or examples per second — without making any single one faster. TP splits the *work for one token* across GPUs. With TP=8, each GPU reads only 1/8 of the weights from memory, and all eight read at the same time. Since [decode latency](../05-ai-foundations/inference-arithmetic.html) is set by how long it takes to read the weights, each token comes out much sooner. This makes it the primary tool for inference latency, not just for fitting large models.
 
 ## Pipeline parallelism
 
@@ -115,7 +116,7 @@ Bubble fraction grows with stages and shrinks with micro-batches. So deep pipeli
 
 **1F1B scheduling** (one-forward-one-backward) is the standard fix: once the pipeline is full, alternate a forward and a backward so activations are freed as early as possible. Same bubble, far less memory — which lets you run enough micro-batches to make the bubble small.
 
-**Interleaved 1F1B** goes further: give each GPU several non-contiguous chunks of layers (GPU0 gets layers 0–9 *and* 40–49). This shortens the effective pipeline depth per pass and cuts the bubble roughly in proportion, at the cost of more inter-stage communication.
+**Interleaved 1F1B** goes further: give each GPU several non-contiguous chunks of layers (GPU0 gets layers 0–9 *and* 40–49). Each chunk is smaller, so the first micro-batch reaches the last GPU sooner and the warm-up and drain periods shrink — the bubble drops roughly in proportion to the number of chunks. The cost is more inter-stage communication, because each micro-batch now hops between GPUs more times.
 
 The practical rule: keep **micro-batches ≥ 4× stages**, and prefer fewer, larger stages over many small ones.
 :::
@@ -147,7 +148,7 @@ The complication: attention needs every position to see every other position, so
      Near-free when the blocks are large enough.
 ```
 
-**Sequence parallelism** in the Megatron sense is a lighter-weight relative: tensor parallelism leaves LayerNorm and dropout replicated across GPUs, wasting activation memory. Splitting those along the sequence dimension too — with all-gather/reduce-scatter around them — removes the duplication. It's a memory optimisation that composes with tensor parallelism at almost no extra communication cost.
+**Sequence parallelism** in the Megatron sense is a lighter-weight relative. Tensor parallelism only splits the big matrix multiplies. The small operations between them — LayerNorm and dropout — run on the full tensor on *every* GPU, so all eight GPUs store identical copies of those activations. Megatron's fix is to split those operations along the sequence dimension instead (GPU 0 handles tokens 0–511, GPU 1 tokens 512–1,023, and so on), using an all-gather and reduce-scatter to switch between the two layouts. That removes the duplication. It's a memory optimisation that composes with tensor parallelism at almost no extra communication cost.
 
 ## Composing them: 3D (and 4D) parallelism
 
@@ -212,7 +213,7 @@ Everything above is framed around training. Inference changes the objective.
 - **Tensor parallelism reduces TPOT** by splitting the weight read. TP=8 on a 70B model can be ~8× faster per token than TP=1 (minus collective overhead), and it's the standard way to hit aggressive latency targets.
 - **Pipeline parallelism does not help latency** — a token still traverses every stage sequentially. It helps only when the model doesn't fit otherwise, and it adds inter-stage latency per token.
 - **The KV cache shards with tensor parallelism**, so TP also multiplies the cache capacity available, which raises concurrency.
-- **Beyond TP=8, collective overhead dominates.** More replicas beat more shards past that point.
+- **Beyond TP=8, collective overhead dominates.** Past that point, run more replicas (independent full copies of the model, each serving its own requests) rather than splitting one copy into more shards.
 
 :::exercise Design the layout
 Train a 175B model on 512 GPUs of 80 GB — 64 nodes × 8, NVLink within, InfiniBand 50 GB/s across.

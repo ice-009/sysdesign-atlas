@@ -31,6 +31,8 @@ The classic database design keeps data on disks attached to its own machines and
                                          nothing to re-copy
 ```
 
+"Shared-nothing" is the classic layout on the left: each node owns its own disks and shares no storage with the others, so any copying between nodes is the database's own job.
+
 The examples now span most kinds of data system:
 
 | System | What it is | The object-storage idea |
@@ -46,7 +48,7 @@ The examples now span most kinds of data system:
 
 **1. Strong consistency (2020).** S3 became strongly consistent for reads after writes in December 2020. Before that, a reader might not see an object it had just written, which made building a database on it a minefield.
 
-**2. Compare-and-swap on objects (2024).** S3 added *conditional writes*: in August 2024, "create this object only if it doesn't already exist" (`If-None-Match`); in November 2024, "replace this object only if it's still the version I read" (`If-Match` on the ETag). Google Cloud Storage and Azure had offered similar preconditions for longer. That single primitive is enough to coordinate writers without a separate consensus cluster — more below.
+**2. Compare-and-swap on objects (2024).** S3 added *conditional writes*: in August 2024, "create this object only if it doesn't already exist" (`If-None-Match`); in November 2024, "replace this object only if it's still the version I read" (`If-Match` on the ETag — a fingerprint S3 returns with every object, which changes whenever the object does). Google Cloud Storage and Azure had offered similar preconditions for longer. That single primitive is enough to coordinate writers without a separate consensus cluster — more below.
 
 **3. The economics of cloud networking.** In the cloud, copying data between availability zones is billed per gigabyte, in both directions. A classic replicated database or Kafka cluster copies every byte to two other zones — often its largest cost. Object storage replicates across zones internally, with no per-gigabyte transfer charge for writing to it from within the region. Moving replication into the object store removes that line from the bill.
 
@@ -58,7 +60,7 @@ Object storage is durable, cheap and effectively unlimited. It is not fast:
    Local NVMe write                 ~0.02-0.1 ms
    Write to a replica in another    ~1-2 ms
      availability zone
-   S3 Standard PUT                  ~20-100 ms typical, more at the tail
+   S3 Standard PUT                  ~20-100 ms typical, more for the slowest
    S3 Express One Zone              single-digit ms, one zone only
 ```
 
@@ -86,8 +88,8 @@ A database that waited 50 ms per write would be useless for most workloads. The 
 
 The trade is plain: **throughput and cost improve, per-write latency gets worse.** Systems then claw some latency back in a few standard ways:
 
-- **A low-latency write-ahead log in front.** Neon writes its WAL to a small Paxos group of "safekeepers" for fast commits and moves pages to object storage in the background. Others write the log to S3 Express One Zone, or to replicated local disks, and flush to standard object storage later.
-- **Acknowledge on the fast tier, upload later** — and be explicit about what survives losing that tier.
+- **A low-latency write-ahead log in front.** Neon writes its WAL to a small Paxos group of "safekeepers" — three or so servers that must agree, via the Paxos consensus protocol, before a write counts — for fast commits, and moves pages to object storage in the background. Others write the log to S3 Express One Zone, or to replicated local disks, and flush to standard object storage later.
+- **Acknowledge on the fast tier, upload later** — and be explicit about what survives losing that tier. If the fast tier is S3 Express One Zone, an acknowledged write that hasn't reached standard S3 yet is lost if that one zone goes down.
 - **Choose per topic or table.** Kafka's diskless topics are opt-in: low-latency topics keep classic replication, high-volume logs that tolerate a second of delay go diskless.
 
 ## Reads: caching is the whole performance story
@@ -101,13 +103,13 @@ A read that goes all the way to object storage costs tens of milliseconds and a 
    object store everything else    tens of ms
 ```
 
-Routing matters as much as the cache. turbopuffer, for example, sends queries for the same namespace to the same query node so that node's NVMe cache stays warm — the same [cache-affinity](../06-ai-infrastructure/kv-cache-management.html) idea used for LLM prefix caches. A cold read of a rarely touched dataset is slow; a warm read is fast. That's the bet: **most data is cold most of the time**, and paying object-storage prices for it while caching the hot part beats paying replicated-disk prices for all of it.
+Routing matters as much as the cache. turbopuffer, for example, sends queries for the same namespace (one customer's index, say) to the same query node so that node's NVMe cache stays warm — the same [cache-affinity](../06-ai-infrastructure/kv-cache-management.html) idea used for LLM prefix caches. A cold read of a rarely touched dataset is slow; a warm read is fast. That's the bet: **most data is cold most of the time**, and paying object-storage prices for it while caching the hot part beats paying replicated-disk prices for all of it.
 
 ## Coordination without a consensus cluster
 
 The interesting systems problem. Many writers can append immutable files safely — names are unique, nothing is overwritten. The hard part is the one mutable thing every database has: **the pointer to its current state** (the manifest, the table metadata, the list of live files). Two writers updating it at once would corrupt the database.
 
-Classically you'd run a consensus group (ZooKeeper, etcd) to decide who the writer is. With conditional writes, the object store itself can do it:
+Classically you'd run a consensus group (ZooKeeper, etcd) to decide who the writer is. With conditional writes, the object store itself can do it. The trick is a **writer epoch**: a number stored in the manifest that goes up by one every time a new writer takes over. Whoever successfully wrote the latest epoch is the writer.
 
 ```diagram
    THE MANIFEST HOLDS: list of live data files + writer epoch
@@ -123,7 +125,9 @@ Classically you'd run a consensus group (ZooKeeper, etcd) to decide who the writ
                                 A learns it was fenced off and stops
 ```
 
-That's a [fencing token](../02-building-blocks/distributed-locks.html) implemented as a compare-and-swap on a file. SlateDB uses exactly this pattern: each new writer bumps an epoch in the manifest with an `If-Match` write, and its write-ahead-log objects are created with `If-None-Match` names tied to that epoch, so a "zombie" writer that was partitioned away can't slip stale data in after a new writer has taken over.
+That's a [fencing token](../02-building-blocks/distributed-locks.html) implemented as a compare-and-swap on a file.
+
+SlateDB uses exactly this pattern. Each new writer bumps the epoch in the manifest with an `If-Match` write. Its write-ahead-log objects are created with `If-None-Match` ("only if this name doesn't exist yet"), using names tied to that epoch. Together these stop a "zombie" writer — an old writer that was cut off by a network partition or a long pause and still thinks it's in charge — from slipping stale data in after a new writer has taken over.
 
 Table formats work the same way. An Iceberg or Delta commit is an atomic swap of the pointer to the current metadata — via a catalog or, increasingly, via a conditional write on the object store itself. Many writers prepare new files in parallel; only the pointer swap must be serialised, and the loser of a race retries its commit against the new state.
 

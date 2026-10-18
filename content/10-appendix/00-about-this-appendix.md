@@ -15,11 +15,11 @@ unlocks: Using the interview material as a translation layer rather than a curri
 
 ## Why this is an appendix
 
-Studying a subject and preparing for an interview about it are different activities, and organising the first around the second produces a specific kind of damage: you learn which answer is expected rather than why it's right, and the knowledge doesn't transfer to a problem nobody wrote a guide for.
+Studying a subject and preparing for an interview about it are different activities. If you organise your studying around interviews, you get a specific kind of damage: you learn which answer is expected rather than why it's right. That knowledge then doesn't carry over to a new problem that nobody has written a guide for.
 
 So the rest of this atlas is organised around understanding, in prerequisite order, with derivations and primary sources. This section is a **translation layer**: how that understanding maps onto a 45-minute conversation with a stranger holding a rubric.
 
-If you never interview again, you lose nothing by skipping it. If you have a loop next month, it's the most immediately useful thing here.
+If you never interview again, you lose nothing by skipping it. If you have an interview loop next month — the series of back-to-back interviews a company runs before deciding — it's the most immediately useful thing here.
 
 ## What's in it
 

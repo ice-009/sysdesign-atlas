@@ -91,7 +91,7 @@ A single `switch` that *creates* the right object — in a factory — is not a 
 
 **The smell:** using raw strings and numbers for things that have rules. Money as `double`. An email as `String`. A seat as `int row, int col` passed everywhere as a pair.
 
-**Why it hurts:** the rules have nowhere to live, so they're repeated (or forgotten) at every use. `double` money drifts by fractions of a paisa. A `String` email can hold `"hello"`.
+**Why it hurts:** the rules have nowhere to live, so they're repeated (or forgotten) at every use. `double` money drifts by fractions of a paisa, because a `double` can't store most decimals exactly — in Java, `0.1 + 0.2` gives `0.30000000000000004`, and those tiny errors add up across thousands of transactions. A `String` email can hold `"hello"`.
 
 **The fix — Replace Primitive with Object.** Make a small value class that enforces the rule once.
 
@@ -106,7 +106,7 @@ record Email(String value) {
 record Money(long minor, Currency currency) { ... }   // whole paise, never double
 ```
 
-Now an `Email` that exists is valid by definition, and a method that takes `Money` can't be handed a temperature by accident. This is the cheapest improvement you can make to an LLD answer, and the one interviewers notice most — see how [Splitwise](splitwise.html) uses `Money`.
+Now an `Email` that exists is valid by definition, because the constructor refuses to create a bad one. And a method that takes `Money` can't be handed a temperature by accident — a method taking a bare `double` would accept any number at all. This is the cheapest improvement you can make to an LLD answer, and the one interviewers notice most — see how [Splitwise](splitwise.html) uses `Money`.
 
 ## Long parameter lists and data clumps
 
@@ -164,7 +164,7 @@ class InvoicePrinter {
 String city = booking.getCustomer().getAddress().getCity();
 ```
 
-This line knows that bookings have customers, customers have addresses, and addresses have cities. Change any link and it breaks. The rule it breaks has a name — the **Law of Demeter**: talk to your friends, not to your friends' friends.
+This line knows that bookings have customers, customers have addresses, and addresses have cities. Change any link — say, a customer gets a list of addresses instead of one — and this line breaks, along with every other line like it. The rule it breaks has a name — the **Law of Demeter**: talk to your friends, not to your friends' friends. In code: call methods on objects you hold directly (`booking`), not on objects you dug out of them (`booking`'s customer's address).
 
 **The fix — Hide Delegate.** Ask the nearest object for what you need and let it decide how to get it.
 
@@ -172,7 +172,7 @@ This line knows that bookings have customers, customers have addresses, and addr
 String city = booking.customerCity();
 ```
 
-Don't overdo it: chains over plain data (`config.db().url()`) or fluent builders are fine. The smell is when the chain exposes *behaviour* you'd otherwise have to change in many places.
+Don't overdo it. Some chains are fine: reading plain settings data (`config.db().url()`), or a *fluent builder* where each call returns the same builder so you can chain them (`builder.name("x").size(3).build()`). The smell is when the chain walks through the internal structure of several real objects — structure that, if it changed, would force edits in many places.
 
 ## Boolean flag arguments
 
@@ -187,7 +187,7 @@ Don't overdo it: chains over plain data (`config.db().url()`) or fluent builders
 Two smells that are mirror images, and worth naming as a pair:
 
 - **Shotgun surgery:** one change forces edits in many classes. Adding a currency means touching `Order`, `Invoice`, `Refund`, `Report` and `Ledger`. The fix is to gather the scattered logic into one place — often a value object like `Money`.
-- **Divergent change:** one class changes for many unrelated reasons. `UserService` changes for login rules, for profile fields, *and* for email templates. The fix is to split it — the god class again, seen from the outside.
+- **Divergent change:** one class changes for many unrelated reasons. `UserService` changes for login rules, for profile fields, *and* for email templates. The fix is to split it. This is really the god class again — just noticed from the change history ("why does this file change every week?") rather than from reading it.
 
 ## Duplicated code — with a caution
 
@@ -195,7 +195,7 @@ Two smells that are mirror images, and worth naming as a pair:
 
 **The fix — Extract Method,** or Extract Class if the duplicate is larger.
 
-The caution: two pieces of code that look the same today aren't always the same *idea*. Merging a tax calculation and a shipping calculation because both multiply by 1.18 couples two things that will change for different reasons. A common rule of thumb is the *rule of three*: tolerate it twice, extract it the third time.
+The caution: two pieces of code that look the same today aren't always the same *idea*. Suppose a tax calculation and a shipping calculation both happen to multiply by 1.18. Merge them into one method, and the day the tax rate changes, shipping prices change with it by accident — you've tied together two things that change for different reasons. A common rule of thumb is the *rule of three*: tolerate it twice, extract it the third time.
 
 ## The opposite smell: building for a future that never comes
 

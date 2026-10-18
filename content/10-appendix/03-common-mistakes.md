@@ -42,7 +42,7 @@ Naming technologies without justification is a red flag, not a green one. It sug
 
 Senior engineers are evaluated on *judgment*, and judgment includes knowing what not to build. Complexity you can't justify is a liability.
 
-**The fix:** match the solution to the scale, and **say the threshold**. "One Postgres primary handles 10K QPS comfortably. I'd shard when sustained writes approach 30K/s or the working set stops fitting in RAM." Proposing the simple thing confidently is a senior signal.
+**The fix:** match the solution to the scale, and **say the threshold**. "One Postgres primary handles 10K QPS comfortably. I'd shard when sustained writes approach 30K/s or the working set stops fitting in RAM." (The *working set* is the data being actively read — once it no longer fits in memory, most reads go to disk and get much slower.) Proposing the simple thing confidently is a senior signal.
 
 ## 5. Ignoring hints
 
@@ -78,7 +78,7 @@ Technical depth is roughly 30% of the score, and breadth cannot substitute for i
 
 **The mistake:** a design where every component works forever, with no discussion of what happens when one doesn't.
 
-**The fix:** volunteer failure analysis. Walk the diagram and kill each box. "If the cache cluster dies, all reads hit the database — which is sized for 5% of that, so it falls over. I'd add a circuit breaker to shed load rather than take the database down." See [Failure Modes](../01-fundamentals/failure-modes.html).
+**The fix:** volunteer failure analysis. Walk the diagram and kill each box. "If the cache cluster dies, all reads hit the database — which is sized for 5% of that, so it falls over. I'd add a circuit breaker to shed load rather than take the database down." Here *falls over* means the database is overwhelmed and stops responding. A *circuit breaker* notices the overload and starts rejecting some requests straight away (*shedding load*), so some users get an error but the database stays up for the rest. See [Failure Modes](../01-fundamentals/failure-modes.html).
 
 ## 10. The unlabeled diagram
 
@@ -94,7 +94,7 @@ Every interesting decision lives in those arrows. Sync or async? What protocol? 
 
 Real systems choose per operation — the payment is strict, the view counter isn't. Declaring one setting for the whole system suggests you learned [CAP](../fundamentals/cap-pacelc.html) as a slogan rather than as a decision you make repeatedly.
 
-**The fix:** classify the data. "Inventory and payment need linearizability — a read there drives an irreversible action. Feed and counters are eventual. The user's own posts get read-your-writes, because that's the only staleness anyone actually notices." See [Consistency Models](../01-fundamentals/consistency-models.html).
+**The fix:** classify the data. "Inventory and payment need linearizability — a read there drives an irreversible action. Feed and counters are eventual. The user's own posts get read-your-writes, because that's the only staleness anyone actually notices." *Linearizability* means every read sees the latest write, as if there were one copy of the data. *Read-your-writes* is weaker: other people may see your post a moment late, but you always see it immediately after posting. See [Consistency Models](../01-fundamentals/consistency-models.html).
 
 ## 12. Forgetting the operational reality
 
@@ -102,13 +102,13 @@ Real systems choose per operation — the payment is strict, the view counter is
 
 Most outages are caused by *change*, not hardware — so a design that ignores change ignores the dominant failure mode.
 
-**The fix:** mention how you'd roll it out (staged, cell by cell, with automated rollback), what you'd monitor (queue lag in *time*, p99 split by success/failure, saturation), and how you'd migrate. This is a distinctly senior differentiator that few candidates touch.
+**The fix:** mention how you'd roll it out, what you'd monitor, and how you'd migrate. For rollout: staged, to one slice of users (a *cell*) at a time, with automatic rollback if errors rise. For monitoring: queue lag measured in *time* ("messages are 40 seconds behind", not "12,000 messages queued"), p99 latency split by success and failure (fast errors can hide slow successes in a combined number), and saturation — how close each resource is to full. This is a distinctly senior differentiator that few candidates touch.
 
 ## 13. Cost blindness
 
 **The mistake:** replicating petabytes across regions with no acknowledgment of what that costs.
 
-**The fix:** mention cost where it's material. "At 1.5 EB/year, tiering cold content to archive storage isn't an optimization — it's the difference between viable and not." Cross-region egress, hot-tier storage, and transcoding compute are all worth naming.
+**The fix:** mention cost where it's material. "At 1.5 EB/year, tiering cold content to archive storage isn't an optimization — it's the difference between viable and not." Cross-region egress (the fee cloud providers charge for data leaving a region), hot-tier storage (fast, expensive storage for frequently read data), and transcoding compute are all worth naming.
 
 ## 14. Silence
 

@@ -54,11 +54,11 @@ One region serves everything; another holds replicated data, ready to take over.
 ```
 
 **Pros:** simple, no write conflicts, no distributed transactions, and your application is essentially unchanged.
-**Cons:** the standby is idle capacity you pay for; failover is a real, risky operation; async replication means an RPO of seconds.
+**Cons:** the standby is idle capacity you pay for; failover is a real, risky operation; async replication means an RPO of seconds. (RPO, *recovery point objective*, is how much recent data you can lose. Writes the active region accepted but hadn't yet copied to the standby — usually the last few seconds — are lost when it dies.)
 
-**Failover is the hard part.** Detecting region failure, promoting the database, redirecting traffic, and rehydrating caches takes 5–30 minutes if practiced and much longer if not.
+**Failover is the hard part.** Detecting region failure, promoting the database, redirecting traffic, and refilling the standby's empty caches takes 5–30 minutes if practiced and much longer if not.
 
-The detail most designs miss: **an untested failover doesn't work.** Run regular game days that actually fail over. Otherwise the first real attempt discovers that a DNS TTL is 24 hours, a secret only exists in region A, and the standby database was three days behind.
+The detail most designs miss: **an untested failover doesn't work.** Run regular *game days* — scheduled drills where you deliberately fail over for real. Otherwise the first real attempt discovers that a DNS TTL is 24 hours, a secret only exists in region A, and the standby database was three days behind.
 
 ### Active–active, partitioned writes (the sweet spot)
 
@@ -96,7 +96,7 @@ Synchronous replication across regions via Paxos/Raft. Strong consistency everyw
 
 Note the mitigation these systems use: place all replicas of a shard in *nearby* regions (e.g. three US regions) so the quorum round trip is 30 ms, not 200 ms — you get regional fault tolerance without paying the global latency.
 
-**Amazon Aurora DSQL** (generally available May 2025) is a newer take on the same goal, and a useful contrast because it avoids locks entirely. It's a serverless, Postgres-compatible distributed SQL database whose multi-Region clusters are active–active with strong consistency: two peered Regional endpoints present one logical database, and a third *witness* Region holds only the log, so there's a majority without a full third copy.
+**Amazon Aurora DSQL** (generally available May 2025) is a newer take on the same goal, and a useful contrast because it avoids locks entirely. It's a serverless, Postgres-compatible distributed SQL database whose multi-Region clusters are active–active with strong consistency. Two Regions each have a full endpoint you can read and write through, and both behave as one database. A third *witness* Region stores only the transaction log, not the data. That gives three voters — enough for a majority if one Region fails — without paying for a full third copy.
 
 ```diagram
    read:    served from a snapshot (MVCC), no locks, no coordination
@@ -109,7 +109,7 @@ Note the mitigation these systems use: place all replicas of a shard in *nearby*
               conflict    → abort; the client retries the transaction
 ```
 
-Two consequences worth naming. The cross-Region round trip is paid **once per transaction, at commit**, not once per statement, which is what makes strong consistency across Regions tolerable. And because it uses [optimistic concurrency](distributed-transactions.html) rather than locking, contention shows up as aborted commits that must be retried — the same contract as serializable snapshot isolation in a single database. Snapshot timestamps depend on closely synchronised clocks (AWS's precision time service), echoing Spanner's reliance on bounded clock uncertainty; see [clocks](clocks.html).
+Two consequences worth naming. The cross-Region round trip is paid **once per transaction, at commit**, not once per statement, which is what makes strong consistency across Regions tolerable. And because it uses [optimistic concurrency](distributed-transactions.html) rather than locking, nobody waits on anybody during the transaction. Instead, when two transactions touch the same rows, one of them fails at commit and must be retried — the same contract as serializable snapshot isolation in a single database. Snapshot timestamps depend on closely synchronised clocks (AWS's precision time service), echoing Spanner's reliance on bounded clock uncertainty; see [clocks](clocks.html).
 
 ## Data strategy
 
@@ -126,11 +126,11 @@ The insight worth stating: **most data doesn't need global consistency.** Once y
 
 ## Traffic routing
 
-- **GeoDNS** — resolve to the nearest region. Universal, coarse (it sees the resolver, not the user), and slow to fail over due to TTL caching.
-- **Anycast** — one IP advertised from everywhere; BGP routes to the nearest. Fast failover (route withdrawal), no DNS caching problem.
+- **GeoDNS** — the DNS server answers with the IP of the region nearest the asker. Universal, but coarse: it sees the location of the user's DNS resolver (often their ISP's, sometimes in another city or country), not the user. And slow to fail over, because clients and resolvers cache the old answer until its TTL runs out.
+- **Anycast** — every region announces the *same* IP address, and internet routing (BGP) delivers each user's packets to the nearest one. Fast failover: a failed region simply stops announcing the address, and traffic flows to the next-nearest within seconds. No DNS caching problem.
 - **Application-level routing** — a lightweight global tier redirects to the correct home region. Necessary for partitioned-write architectures, because routing must follow *data ownership*, not geography.
 
-**Capacity is the trap.** If region A fails and its traffic moves to region B, does B have room? Two regions each running at 70% cannot absorb each other. Tolerating single-region failure means running each at ≤50%, which is expensive — and this is exactly the kind of cost reasoning that distinguishes a senior answer. With three regions you only need ~33% headroom, which is why three often beats two.
+**Capacity is the trap.** If region A fails and its traffic moves to region B, does B have room? Two regions each running at 70% cannot absorb each other — the survivor would need to run at 140%. Tolerating single-region failure means running each at ≤50%, which is expensive — and this is exactly the kind of cost reasoning that distinguishes a senior answer. With three regions, a failed region's load splits between two survivors, so each can run at about 66% and keep only ~33% spare. That's why three often beats two.
 
 ## Cell-based architecture
 
@@ -160,7 +160,9 @@ Instead of one large system per region, run many independent **cells**, each a c
 [Cells & shuffle sharding](cells-and-shuffle-sharding.html) goes deeper: sizing cells, keeping the router boring, migrating customers between cells, and shuffle sharding to contain a single toxic customer.
 
 :::goat Bring up cells unprompted
-It is rarely proposed, and it is what operational maturity actually looks like: rather than one large deployment per region, partition into cells of about 100K users each. That bounds the blast radius of any failure or bad deploy to a few percent of users, gives me a known scaling unit, and lets me do staged rollouts cell by cell. The tradeoff is a routing layer I need to keep extremely simple and highly available, plus lower per-cell utilization."
+It is rarely proposed, and it is what operational maturity actually looks like:
+
+"Rather than one large deployment per region, I'd partition into cells of about 100K users each. That bounds the blast radius of any failure or bad deploy to a few percent of users, gives me a known scaling unit, and lets me do staged rollouts cell by cell. The tradeoff is a routing layer I need to keep extremely simple and highly available, plus lower per-cell utilization."
 :::
 
 ## Things that break at multi-region scale
@@ -171,8 +173,8 @@ Worth having ready as a checklist:
 - **Uniqueness constraints.** "Unique username" cannot be enforced locally in two regions accepting writes. Either route all registrations through one region, or accept a reconciliation process.
 - **Caches.** Invalidation across regions is asynchronous, so a stale entry can persist in one region after an update in another. Use short TTLs rather than trying to make invalidation synchronous.
 - **Sessions.** Don't replicate them; use signed tokens so any region can validate without shared state.
-- **Rate limits.** Global limits need cross-region coordination on the hot path. The usual answer is per-region limits at 1/N of the global budget, accepting imprecision.
-- **Cross-region egress cost.** Often a genuinely large line item, and one that is routinely left out of estimates. Replicating everything everywhere is expensive in ways that show up on the bill rather than the diagram.
+- **Rate limits.** A truly global limit means checking with other regions on every single request, adding a cross-region round trip to each one. The usual answer is per-region limits at 1/N of the global budget, accepting imprecision (a user hitting two regions might get slightly more than their limit).
+- **Cross-region egress cost.** Cloud providers charge for data leaving a region. Often a genuinely large line item, and one that is routinely left out of estimates. Replicating everything everywhere is expensive in ways that show up on the bill rather than the diagram.
 
 :::exercise Design across regions
 1. Three regions, 150 ms apart. A write must be durable in two regions before acknowledgement. What is the floor write latency from each region?

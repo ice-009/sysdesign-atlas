@@ -54,7 +54,7 @@ Assume: coins and notes, choose first then pay, gives change, one customer at a 
 
 Two decisions to say out loud:
 
-**Escrow is separate from the cash box.** The coins a customer inserts are *theirs* until the sale completes. Keeping them apart makes cancel trivial — hand back exactly what's in escrow — and makes "never lose money" something you can check: `escrow + cashBox` before and after any operation must account for every coin.
+**Escrow is separate from the cash box.** *Escrow* means money held on someone's behalf until a deal completes. The coins a customer inserts are *theirs* until the sale completes. Keeping them apart makes cancel trivial — hand back exactly what's in escrow — and makes "never lose money" something you can check: `escrow + cashBox` before and after any operation must account for every coin.
 
 **Money is whole rupees (or paise) in a `long`,** wrapped in a `Money` type. The reason is the same one [Splitwise](splitwise.html) gives: floating point drifts.
 
@@ -181,8 +181,9 @@ class GreedyChangeMaker implements ChangeMaker { ... }
 class BoundedChangeMaker implements ChangeMaker {
     public Optional<Coins> make(Money amount, Coins available) {
         // best[v] = fewest coins making v from what's in stock: the standard
-        // bounded coin-change DP over amounts 0..amount. Amounts are at most
-        // a few hundred, so this takes microseconds.
+        // bounded coin-change DP (dynamic programming — solve every smaller
+        // amount first, then build each larger one from those answers).
+        // Amounts are at most a few hundred, so this takes microseconds.
     }
 }
 ```
@@ -226,23 +227,23 @@ Two details worth naming:
 
 One customer at a time means no races between customers. But there are still two actors: the customer and the operator (or a remote monitoring thread reading stock levels).
 
-> "Every public method on `VendingMachine` runs under one lock, so a state transition is atomic — nobody can read the inventory halfway through a sale. The operator can only enter `OUT_OF_SERVICE` from `IDLE`, so restocking never interleaves with a sale. Reads for telemetry take a snapshot under the same lock, which is fine because they're rare."
+> "Every public method on `VendingMachine` runs under one lock, so a state transition is atomic — nobody can read the inventory halfway through a sale. The operator can only enter `OUT_OF_SERVICE` from `IDLE`, so restocking never interleaves with a sale. Telemetry — the remote readings of stock levels and cash — takes a snapshot under the same lock, which is fine because those reads are rare."
 
 A single lock is the right answer here. Finer locking would add risk and buy nothing — a vending machine serves one person every thirty seconds.
 
 ## 7 · Extensions (38–43)
 
 **"Accept cards and UPI."**
-> "Payment becomes a `PaymentMethod` strategy. Cash fills escrow coin by coin; a card puts an *authorisation hold* for the price, which plays the same role as escrow — it's captured after dispensing and released on a jam. The state machine doesn't change, because it only asks 'is the price covered?'"
+> "Payment becomes a `PaymentMethod` strategy. Cash fills escrow coin by coin; a card puts an *authorisation hold* for the price — the bank reserves the money on the card without moving it yet. That plays the same role as escrow: the money is actually taken (*captured*) after dispensing, and the hold is cancelled on a jam. The state machine doesn't change, because it only asks 'is the price covered?'"
 
 **"Several slots hold the same product."**
 > "`Inventory.available(code)` maps a product code to any non-empty slot. The customer picks a product, the machine picks a slot."
 
 **"Happy-hour pricing."**
-> "A `PricingPolicy` that `Product.price()` defers to. Selling logic never sees how the price was worked out."
+> "A `PricingPolicy` that `Product.price()` asks for the current price. Selling logic never sees how the price was worked out."
 
 **"A fleet of machines reporting stock to head office."**
-> "Each machine emits events — sold, low stock, jammed, cash box nearly full — on its own schedule. The machine stays fully usable offline; reporting is a side effect, never on the sale path."
+> "Each machine emits events — sold, low stock, jammed, cash box nearly full — on its own schedule. The machine stays fully usable offline. Reporting happens alongside sales, never as a step in one — so a dead network connection can never stop someone buying a drink."
 
 :::exercise Run the money through
 A drink costs ₹35. The cash box holds one ₹10 and four ₹2 coins, nothing else. A customer selects the drink and inserts a ₹50 note.

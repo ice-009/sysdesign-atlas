@@ -33,7 +33,7 @@ Neither is "modern" or "legacy". They trade different costs, and the right choic
    function call
 ```
 
-That last line is the heart of it. In a monolith, orders calling payments is a function call: it takes nanoseconds and never "partly fails". In microservices it's a network request that can be slow, time out, or succeed on the far side while you see an error.
+That last line is the heart of it. In a monolith, orders calling payments is a function call: it takes nanoseconds and never "partly fails". In microservices it's a network request that can be slow, time out, or succeed on the far side while you see an error. For example, payments charges the card, but the reply is lost on the way back — orders sees a timeout and has no idea whether the customer was charged.
 
 ## In between: the modular monolith
 
@@ -43,7 +43,7 @@ It also makes a later split cheap: a module with a clean interface and its own t
 
 ## What splitting buys
 
-- **Teams move independently.** Each team owns a service: its code, its deploys, its on-call. Twenty teams no longer queue behind one release train or break each other's tests. This is the main reason companies split, and it's an organisational benefit more than a technical one.
+- **Teams move independently.** Each team owns a service: its code, its deploys, its on-call. Twenty teams no longer wait for one shared release schedule (a *release train*) where everyone's changes ship together, or break each other's tests. This is the main reason companies split, and it's an organisational benefit more than a technical one.
 - **Independent deploys.** Ship a payments fix without redeploying search.
 - **Independent scaling.** The image-resizing service gets 50 machines with GPUs; the settings service gets two small ones.
 - **Contained failures** — *if* designed for it. A crash in recommendations doesn't take down checkout, as long as checkout treats recommendations as optional.
@@ -55,7 +55,7 @@ This is the part interviewers want to hear you say unprompted.
 
 - **Every call can fail.** Timeouts, retries, circuit breakers and fallbacks become everyday code. A request that touches six services is only as reliable as all six together — see [Failure Modes](../01-fundamentals/failure-modes.html).
 - **Latency adds up.** A chain of five calls at 20 ms each is 100 ms before any real work.
-- **No shared transactions.** "Create the order and charge the card" can't be one database transaction across two services' databases. You need [sagas](../03-distributed/distributed-transactions.html) — steps with compensating actions — and you have to accept states like "order created, payment pending".
+- **No shared transactions.** "Create the order and charge the card" can't be one database transaction across two services' databases. You need [sagas](../03-distributed/distributed-transactions.html) — a sequence of local steps, where each step has an undo action (a *compensating action*) to run if a later step fails: if the card charge fails, cancel the order that was already created. And you have to accept in-between states like "order created, payment pending".
 - **No joins.** A report needing orders *and* users can't join two databases; data is copied between services through events, and copies can lag.
 - **Much more to run.** Deploy pipelines, monitoring, logging and on-call per service, plus service discovery, distributed tracing to follow one request across many services, and versioned APIs that can't break callers.
 - **Harder to test end to end.** No single process to start and click through.

@@ -56,9 +56,9 @@ Three ways to build it:
 |---|---|---|
 | **Workflow engine** (Temporal, Restate, DBOS) | Code looks sequential; the engine records every side effect and replays deterministically on recovery | Best ergonomics; a significant dependency |
 | **Explicit state machine** | Persist a state row; each step is a transition; a worker picks up pending work | Full control, more code, easy to reason about |
-| **Event-sourced trajectory** | Append every event to a log; rebuild state by replay | Excellent auditability; replay must be pure |
+| **Event-sourced trajectory** | Append every event to a log; rebuild state by replay | Excellent auditability; replay must be pure — rebuilding state only reads the log, never calls a tool again |
 
-For most teams the state-machine approach on top of an existing [job scheduler](../08-case-studies/job-scheduler.html) is the pragmatic choice: an agent run is a row with a status, a step index, and a serialised trajectory, and workers lease runs and advance them one step at a time.
+For most teams the state-machine approach on top of an existing [job scheduler](../08-case-studies/job-scheduler.html) is the pragmatic choice: an agent run is a row with a status, a step index, and a serialised trajectory. Workers **lease** runs — claim one for a limited time, so that if the worker dies the lease expires and another worker picks the run up — and advance them one step at a time.
 
 :::goat The replay rule that makes durability work
 Whatever the mechanism, one invariant governs everything: **replaying a trajectory must not repeat side effects.**
@@ -70,13 +70,15 @@ The corollary is that anything nondeterministic — the current time, a random I
 
 ## Sandboxing
 
-Agents that execute code, run shell commands, or browse the web are executing untrusted input — because the model's output is derived from user input, and a [prompt injection](guardrails-and-abuse.html) turns the model into a confused deputy.
+Agents that execute code, run shell commands, or browse the web are executing untrusted input — because the model's output is derived from user input. A [prompt injection](guardrails-and-abuse.html) turns the model into a **confused deputy**: a program that legitimately holds powers (run code, read files) and is tricked into using them on an attacker's behalf.
 
 ```diagram
    ESCALATING ISOLATION
 
    In-process eval          ✗ never. Trivially escapable.
-   Container (Docker)       ⚠ shared kernel; escapes exist
+   Container (Docker)       ⚠ all containers share the host's
+                              kernel, so one kernel bug lets
+                              code escape
    gVisor / Kata            ✓ syscall interception or a
                               lightweight VM
    Firecracker microVM      ✓ real VM boundary, ~125 ms boot
@@ -91,7 +93,7 @@ Agents that execute code, run shell commands, or browse the web are executing un
      · destroy after use; never reuse a sandbox across users
 ```
 
-**Network egress is the control that matters most.** A sandbox with unrestricted outbound access can exfiltrate anything it can read, including data the agent legitimately retrieved for the user. Default-deny with an allowlist of specific hosts is the only defensible posture.
+**Network egress is the control that matters most.** A sandbox with unrestricted outbound access can exfiltrate — quietly send out to an attacker's server — anything it can read, including data the agent legitimately retrieved for the user. Default-deny with an allowlist of specific hosts is the only defensible posture.
 
 **Startup latency drives the design.** A Firecracker microVM boots in ~125 ms; a container in tens of milliseconds; a fresh VM in seconds. For interactive agents, maintaining a **warm pool** of pre-booted sandboxes turns a visible delay into an invisible one — the same pooling logic as database connections, with a stronger reason.
 
@@ -112,7 +114,7 @@ An agent platform is a scheduler for long-running, resource-hungry, variable-dur
    five-figure bill.
 ```
 
-**The model API is a shared, rate-limited resource**, and it is usually the real bottleneck. Fifty concurrent agents each making a call is fifty concurrent requests against a quota shared with the rest of your product. This needs a token-bucket budget with per-tenant fair queueing, and it needs [backpressure](../03-distributed/backpressure.html) — when the budget is exhausted, queue or shed, never retry blindly into a rate limit.
+**The model API is a shared, rate-limited resource**, and it is usually the real bottleneck. Fifty concurrent agents each making a call is fifty concurrent requests against a quota shared with the rest of your product. This needs a token-bucket budget (an allowance of requests that refills at a fixed rate) with per-tenant fair queueing, so one busy tenant can't starve the rest, and it needs [backpressure](../03-distributed/backpressure.html) — when the budget is exhausted, queue or shed, never retry blindly into a rate limit.
 
 **Long-running work must not hold a request thread.** The correct shape is: accept the request, persist the run, return an ID immediately, and stream or poll for progress. An agent that pauses for human approval may wait hours; no connection should be held open for that.
 
@@ -161,8 +163,8 @@ Make trajectories **replayable in a viewer**. When someone reports "the agent di
 The controls, all of which are cheap to add and expensive to omit:
 
 1. **Hard per-run cost ceiling.** Terminate and return partial results. Not a warning — a stop.
-2. **Per-user and per-tenant daily budgets**, enforced at admission.
-3. **Global spend rate alarm** on a short window, not a daily total.
+2. **Per-user and per-tenant daily budgets**, enforced at admission — checked before a run is allowed to start, not after it has spent.
+3. **Global spend rate alarm** on a short window, not a daily total. A daily total only fires once the day's damage is done; spend measured over, say, 10 minutes catches the $4,000-an-hour loop within minutes.
 4. **Cost estimate before starting**, from the task shape, so an obviously expensive run can be rejected or confirmed.
 5. **Cheaper models for cheap steps.** Classification, routing, and simple extraction do not need the frontier model. This often halves the cost of a trajectory.
 
@@ -171,11 +173,11 @@ The controls, all of which are cheap to add and expensive to omit:
 When runs spawn sub-runs, you have a distributed system with a dependency graph.
 
 - **Parent/child runs with propagated budgets.** A child's cost counts against the parent's ceiling, or the ceiling means nothing.
-- **Cancellation must propagate.** Cancelling a parent must terminate its children, or you leak expensive orphans.
+- **Cancellation must propagate.** Cancelling a parent must terminate its children, or you leak expensive orphans — child runs that keep working and billing with nobody waiting for their result.
 - **Deadlines propagate too** — the same [deadline propagation](../01-foundations/networking.html) as any RPC chain.
 - **Fan-out limits.** An agent that can spawn agents needs a depth limit and a total-descendant limit, or a single request can recursively consume the platform.
 
-That last one is not hypothetical. An agent whose plan includes "spawn a sub-agent per file" applied to a large repository is a fork bomb with a language model attached.
+That last one is not hypothetical. An agent whose plan includes "spawn a sub-agent per file" applied to a large repository is a fork bomb with a language model attached — like the classic program that copies itself until the machine is full, each sub-agent can spawn more until every limit is exhausted.
 
 :::exercise Design the platform
 A platform running customer-facing agents: 10,000 runs/day, 5–60 steps each, some executing user-supplied code, some requiring human approval before external actions.

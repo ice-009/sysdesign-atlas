@@ -36,11 +36,13 @@ Simple to state, and it introduces the pattern behind every media system in this
             at 200 KB served = 300 MB/s egress
 ```
 
-**What those numbers decided:** 1.5 PB/year rules out the database immediately and makes storage tiering mandatory. 300 MB/s of egress is affordable from a CDN and expensive from your own origin. And the 50:1 read:write ratio says: spend effort on the write path so the read path can be trivial.
+**What those numbers decided:** 1.5 PB/year rules out the database immediately and makes storage tiering mandatory. 300 MB/s of egress (data sent out to viewers) is affordable from a CDN and expensive from your own origin. And the 50:1 read:write ratio says: spend effort on the write path so the read path can be trivial.
 
 ## Phase 1 — Don't proxy the bytes
 
 The instinct is to POST the file to your API. Don't.
+
+Instead, use a **presigned URL**: your server asks the object store for a temporary upload link that carries its own signature, and hands it to the client. Whoever holds that link can upload one file to one key until it expires — without needing your storage credentials.
 
 ```diagram
    NAIVE
@@ -86,9 +88,9 @@ A page needs a thumbnail, not a 3 MB original. So every upload has to become sev
                   status = ready → database
 ```
 
-The user gets an immediate response with `status: processing`, and the UI shows a placeholder. This is the [queue](../building-blocks/message-queues.html) pattern doing exactly what it's for: converting a latency problem into a throughput problem.
+The user gets an immediate response with `status: processing`, and the UI shows a placeholder. This is the [queue](../building-blocks/message-queues.html) pattern doing exactly what it's for. Without the queue, the slow work sits inside the user's request and they feel every second of it (a latency problem). With the queue, the user gets an answer instantly, and the only question left is whether you have enough workers to keep up with the backlog (a throughput problem) — which you fix by adding workers.
 
-**Workers must be idempotent.** The queue is at-least-once, so the same image *will* be processed twice. Key the output on `(image_id, size, version)` so a reprocess overwrites rather than duplicating. See [Idempotency](../distributed/idempotency.html).
+**Workers must be idempotent** — running the same job twice must leave the same result as running it once. The queue is at-least-once: it guarantees every message is delivered, but sometimes delivers one more than once (for example, when a worker crashes before confirming it finished). So the same image *will* be processed twice. Key the output on `(image_id, size, version)` so a reprocess overwrites rather than duplicating. See [Idempotency](../distributed/idempotency.html).
 
 ## Phase 3 — Serving
 
@@ -102,7 +104,7 @@ Two rules that make this work:
 
 **Immutable URLs.** Include a content hash in the key: `/img/a3f9c2b1/800x600.webp`. Now you can cache for a year with `immutable`, never invalidate anything, and a re-upload just creates a new URL. This is the single highest-leverage decision in the read path.
 
-**Serve modern formats with fallback.** WebP/AVIF cut bytes substantially versus JPEG at equal quality. Negotiate on `Accept`, but be careful — varying on the full `Accept` header fragments your cache badly. Normalize it to a small set of buckets first.
+**Serve modern formats with fallback.** WebP/AVIF cut bytes substantially versus JPEG at equal quality. Browsers list the formats they support in the `Accept` request header, so you pick the format from that. But be careful: if the CDN uses the full `Accept` header as part of its cache key, every slightly different browser string gets its own cached copy, and your hit rate collapses. Normalize the header to a small set of buckets first — say "supports AVIF", "supports WebP", "JPEG only" — and cache one copy per bucket.
 
 ## Phase 4 — Cost
 

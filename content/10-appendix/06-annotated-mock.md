@@ -91,7 +91,7 @@ The number I actually care about most:
 
 **Interviewer:** Go on.
 
-**Candidate:** Fanout cost. 1,000 uploads a second times an average of, say, 200 followers, is **200,000 feed writes per second** if I materialize feeds eagerly. That's large but tractable.
+**Candidate:** Fanout cost. 1,000 uploads a second times an average of, say, 200 followers, is **200,000 feed writes per second** if I materialize feeds eagerly — that is, copy every new post into each follower's stored feed the moment it's posted. That's large but tractable.
 
 But one post from a 100-million-follower account is **100 million writes from a single action**. That's the number that kills the naive design.
 
@@ -112,9 +112,9 @@ This is textbook. The 100M-writes figure is exactly what I want a candidate to s
 `GET /v1/feed?cursor=...&limit=20`, returns items plus a next cursor.
 `POST /v1/users/{id}/follow`.
 
-I'm using **cursor pagination rather than offset** — offset on a feed that's constantly gaining items shows duplicates and skips as you scroll, and it forces the database to scan and discard rows. A cursor encodes a position and is O(1) and stable.
+I'm using **cursor pagination rather than offset** — offset on a feed that's constantly gaining items shows duplicates and skips as you scroll, and it forces the database to scan and discard rows. A cursor encodes a position — "items older than this one" — so the database jumps straight there, and new items arriving at the top don't shift what you see next.
 
-For upload, the client gets a **presigned URL** and uploads directly to object storage — my application servers never touch the bytes. Then it calls the API with the resulting key, and I verify the object exists and matches the expected size before writing the metadata row.
+For upload, the client gets a **presigned URL** — a temporary link, signed by my server, that allows one upload to one specific location — and uploads directly to object storage — my application servers never touch the bytes. Then it calls the API with the resulting key, and I verify the object exists and matches the expected size before writing the metadata row.
 
 **Interviewer:** Why verify?
 
@@ -130,11 +130,11 @@ For upload, the client gets a **presigned URL** and uploads directly to object s
 
 **Candidate:** Data model:
 
-`photos` in Cassandra — partition key `user_id`, clustering key `created_at` descending. That makes "recent photos by a user" a single-partition range scan, which is the cheapest possible access pattern.
+`photos` in Cassandra — partition key `user_id`, clustering key `created_at` descending. The partition key decides which node stores the row, so all of one user's photos live together; the clustering key keeps them sorted newest-first on disk. That makes "recent photos by a user" a single-partition range scan — one node, reading one contiguous run of rows — which is the cheapest possible access pattern.
 
 `follows` — the pair of user IDs, indexed in both directions. I need "who do I follow" for the read path and "who follows me" for fanout.
 
-`feed_cache` in Redis — a sorted set per user, holding photo IDs scored by timestamp, **trimmed to about 800 entries**.
+`feed_cache` in Redis — a sorted set per user (a Redis structure that keeps members ordered by a number, here the timestamp), holding photo IDs, **trimmed to about 800 entries**.
 
 **Interviewer:** Why trim?
 
@@ -156,7 +156,7 @@ And I'd only materialize feeds for **active** users. Someone who hasn't opened t
 
 The fanout worker looks up the author's followers and writes the photo ID into each follower's Redis feed.
 
-On feed read, the feed service reads the sorted set, then **hydrates** — the cache holds only IDs, so I need photo URLs, author names, like counts, and whether this viewer liked it. That's a batched multi-get across a couple of services.
+On feed read, the feed service reads the sorted set, then **hydrates** — fills in the full details for each ID. The cache holds only IDs, so I need photo URLs, author names, like counts, and whether this viewer liked it. That's a batched multi-get across a couple of services.
 
 Now, the obvious problem with what I've drawn is celebrity fanout. Let me handle that.
 
@@ -175,7 +175,7 @@ On plan, on time, and about to go deep. Strong.
 
 So, hybrid. On post: if the author has fewer than roughly 10,000 followers, push. Above that, don't fan out at all — just store the post and mark the author as a celebrity. On read: take the precomputed feed from Redis, then separately fetch recent posts from the handful of celebrities this user follows, and merge by timestamp.
 
-That works because follower counts follow a power law — the overwhelming majority of accounts are far below any reasonable threshold, so nearly all posts are pushed and reads stay cheap. And each user follows only a few celebrities, so the pull portion is small and bounded.
+That works because follower counts follow a power law — a tiny number of accounts have enormous followings and almost everyone else has very few. So the overwhelming majority of accounts are far below any reasonable threshold, so nearly all posts are pushed and reads stay cheap. And each user follows only a few celebrities, so the pull portion is small and bounded.
 
 **Interviewer:** How did you pick 10,000?
 
@@ -183,7 +183,7 @@ That works because follower counts follow a power law — the overwhelming major
 
 **Interviewer:** What if a normal user suddenly goes viral?
 
-**Candidate:** Good case. The threshold has to be evaluated at post time against the current follower count, not cached — so an account that crosses it starts being pulled on its next post. The awkward case is an account hovering right at the boundary, flipping between push and pull. I'd add hysteresis: promote to celebrity at 10,000 but only demote below 8,000, so it doesn't oscillate.
+**Candidate:** Good case. The threshold has to be evaluated at post time against the current follower count, not cached — so an account that crosses it starts being pulled on its next post. The awkward case is an account hovering right at the boundary, flipping between push and pull. I'd add hysteresis — different thresholds for going up and coming back down: promote to celebrity at 10,000 but only demote below 8,000, so an account at 9,999 gaining and losing a follower doesn't flip back and forth.
 
 :::interview Interviewer notes — minute 33
 ✓ Both alternatives stated with their real costs before recommending
@@ -198,13 +198,13 @@ Clear hire signal at senior. Probing higher now.
 
 **Interviewer:** What happens when the Redis feed cluster fails?
 
-**Candidate:** Feeds are derived data, so nothing is lost — but everyone's feed read now falls through. The important design property is that **the pull path always works**, because it's the same code path I use for celebrities. So a Redis failure degrades to full pull: slower feeds, higher database load, but a functioning product.
+**Candidate:** Feeds are derived data — they can be rebuilt from the photos and follows tables — so nothing is lost. But every feed read now misses the cache and falls through to the database. The important design property is that **the pull path always works**, because it's the same code path I use for celebrities. So a Redis failure degrades to full pull: slower feeds, higher database load, but a functioning product.
 
 I'd want a circuit breaker in front of the database, though. If 750,000 reads a second suddenly go from Redis to Cassandra, Cassandra is sized for a fraction of that and will fall over — which turns a cache outage into a total outage.
 
 **Interviewer:** So you'd shed load?
 
-**Candidate:** Yes, by priority. Serve the first page of the feed and drop the tail; drop like counts and render without them; disable explore. The core interaction survives and the periphery is sacrificed.
+**Candidate:** Yes, by priority. Serve the first page of the feed and refuse requests for older pages; drop like counts and render without them; disable explore. The core interaction survives and the periphery is sacrificed.
 
 And I'd be careful about recovery — bringing an empty Redis cluster back into full traffic means it's cold, so 100% of reads still hit the database and it dies again. Ramp traffic gradually and pre-warm the hottest feeds.
 
@@ -223,7 +223,7 @@ This is L6-flavoured reasoning.
 
 **Candidate:** Three quick things.
 
-**Bottleneck at 10×:** the fanout worker pool. I'd partition it by follower ID so each worker writes to a known set of Redis shards and keeps its pipelines full.
+**Bottleneck at 10×:** the fanout worker pool. I'd partition it by follower ID so each worker always writes to the same small set of Redis shards, and can batch many writes into each round trip instead of scattering single writes everywhere.
 
 **What I'd cut for v1:** ship pull-only. It's simpler, it has no celebrity problem, and it lets us measure the actual follower distribution before committing to a threshold. Add push once we have data.
 

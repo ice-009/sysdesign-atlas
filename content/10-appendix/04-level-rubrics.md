@@ -70,11 +70,11 @@ At this level the technical design is assumed. What's assessed is whether you se
 
 - **Interrogates the requirement itself.** "Is this for latency, disaster recovery, or compliance? If it's disaster recovery, a warm standby we can fail over to in ten minutes is far cheaper than running every region live — the answer changes the whole architecture."
 - **Migration and rollout are part of the design.** Not "here's the system" but "here's how we get from what exists today to this, incrementally, without downtime, with a rollback at each step."
-- **Blast radius thinking.** [Cells](../03-distributed/multi-region.html), staged rollouts, bounded failure domains. Recognizes that [most outages come from change](../01-fundamentals/availability-slas.html), not hardware.
+- **Blast radius thinking.** The *blast radius* is how many users one failure or bad change can hurt. Staff engineers shrink it on purpose: [cells](../03-distributed/multi-region.html) (independent copies of the stack, each serving a slice of users), staged rollouts (ship to 1% before 100%), and bounded failure domains (a crash in one part can't spread to the rest). Recognizes that [most outages come from change](../01-fundamentals/availability-slas.html), not hardware.
 - **Cost as a first-class constraint.** "Cross-region replication of this volume is a large line item — I'd replicate only the transactional core and regenerate derived data locally."
 - **Organizational awareness.** "This boundary means two teams coordinate on every release, which is a real cost. I'd draw it differently." Service boundaries are also team boundaries.
 - **Operability.** What's on the dashboard, what pages someone at 3am, what the runbook says, what a new engineer needs to understand.
-- **Simplification.** Actively removes complexity. "We don't need a service mesh at 15 services — a shared client library gets us retries and mTLS for a fraction of the operational cost."
+- **Simplification.** Actively removes complexity. "We don't need a service mesh at 15 services — a shared client library gets us retries and mTLS for a fraction of the operational cost." (A *service mesh* is extra infrastructure — a proxy beside every service — that handles retries and encryption between services; *mTLS* is that encryption, with both sides proving their identity.)
 
 **The clearest L6 tell:** they change the *problem*, not just the solution — reframing a hard technical requirement into an easier one by questioning a product assumption or moving a boundary.
 
@@ -87,6 +87,8 @@ The same question, "how do you handle the celebrity fanout problem?":
 | **L4** | "We'd fan out asynchronously with a queue so the post request doesn't block." |
 | **L5** | "Push fanout breaks here — a 100M-follower account generates 100M writes from one post. I'd go hybrid: push below ~10K followers, pull above, merged at read time. Costs read-time merge complexity and a threshold to tune, but it caps worst-case write amplification while keeping reads cheap for the vast majority of users." |
 | **L6** | Everything in L5, plus: "I'd also ask whether we need chronological ordering at all — if the feed is ranked, we're not obliged to materialize every post, which changes the fanout problem substantially. And operationally: the threshold is a config value I'd want tunable at runtime, because we'll get it wrong initially and I don't want a deploy to fix it. I'd roll this out behind a flag on 1% of users and compare feed latency and staleness before ramping." |
+
+Some terms from those answers: *push* fanout writes a new post into every follower's stored feed when it's posted; *pull* builds the feed at read time by fetching recent posts from the accounts you follow. *Write amplification* is one action (one post) turning into many writes (one per follower). To *materialize* a post into a feed means actually storing a copy of it there ahead of time.
 
 Note that the L6 answer isn't more technical. It's more *contextual* — it questions the requirement, plans the rollout, and anticipates being wrong.
 

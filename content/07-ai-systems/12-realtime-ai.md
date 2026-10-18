@@ -83,8 +83,9 @@ Six stages, and the abbreviations recur below. **VAD** (voice activity detection
                                           ────────
      total to first audio                   630 ms
 
-   Everything after the first chunk streams in behind
-   playback and is free.
+   Everything after the first chunk is generated while
+   earlier audio is already playing, so the user never
+   waits on it — it's free.
 
    → The wins come from streaming every stage and
      overlapping them. Nothing waits for a complete
@@ -92,7 +93,7 @@ Six stages, and the abbreviations recur below. **VAD** (voice activity detection
 ```
 :::
 
-**The key insight: only time-to-first-audio matters.** Total generation time is irrelevant if playback starts quickly and never starves. This makes [TTFT](../05-ai-foundations/inference-arithmetic.html) the single metric to optimise on the model side — and it means a long prompt is far more costly here than in a text product, because TTFT scales with prompt length.
+**The key insight: only time-to-first-audio matters.** Total generation time is irrelevant if playback starts quickly and never starves — never runs out of audio to play because the next chunk isn't ready yet. This makes [TTFT](../05-ai-foundations/inference-arithmetic.html) the single metric to optimise on the model side — and it means a long prompt is far more costly here than in a text product, because TTFT scales with prompt length.
 
 ## Endpointing
 
@@ -130,9 +131,15 @@ Speculative execution is the same idea as [speculative decoding](../05-ai-founda
 | **WebSocket** | 100–300 ms | Simpler; TCP head-of-line blocking hurts under loss |
 | **HTTP streaming** | 200 ms+ | Output only; no good for capture |
 
-**WebRTC is the right answer for voice**, and it's a real infrastructure commitment: STUN/TURN servers for NAT traversal, an SFU if you have multiple participants, and codec negotiation. Teams routinely start with WebSockets because it's easier and hit a quality ceiling on mobile networks that they cannot fix — TCP retransmission on a lossy link produces exactly the wrong behaviour for audio, where a late packet is worthless.
+**WebRTC is the right answer for voice**, and it's a real infrastructure commitment:
 
-The pieces WebRTC gives you that are easy to underestimate: **acoustic echo cancellation** (without it the assistant hears itself and interrupts itself), **jitter buffering**, and **packet loss concealment**. Reimplementing these is not a weekend project.
+- **STUN/TURN servers** for NAT traversal — helping two devices behind home or mobile routers find a path to each other, and relaying the audio when no direct path exists.
+- **An SFU** (selective forwarding unit) if you have multiple participants — a server that receives each person's stream and forwards it to the others.
+- **Codec negotiation** — the two ends agreeing on an audio format both support.
+
+Teams routinely start with WebSockets because it's easier, and hit a quality ceiling on mobile networks that they cannot fix. The cause is TCP: when a packet is lost, TCP holds back every later packet until the lost one has been resent (**head-of-line blocking**). On a lossy link that means the audio freezes and then bursts. That's exactly the wrong behaviour for audio, where a late packet is worthless — you'd rather skip the missing 20 ms and keep playing.
+
+The pieces WebRTC gives you that are easy to underestimate: **acoustic echo cancellation** (without it the assistant hears itself and interrupts itself), **jitter buffering**, and **packet loss concealment** (filling a missing slice of audio with a plausible guess so the gap isn't heard). Reimplementing these is not a weekend project.
 
 ## Interruption
 
@@ -160,7 +167,7 @@ If you record all four in the conversation history, the model believes it said t
 
 The fix requires tracking playback position and truncating the assistant turn to the audio that actually reached the speaker, usually with a marker: `"...as I was saying— [interrupted]"`.
 
-This is a state-synchronisation problem between two systems with different clocks, and it's the kind of detail that separates voice products that feel natural from ones that feel subtly wrong in a way users can't articulate.
+This is a state-synchronisation problem between two systems with different clocks — the generator runs seconds ahead of the speaker, so "what was said" and "what was heard" are different things — and it's the kind of detail that separates voice products that feel natural from ones that feel subtly wrong in a way users can't articulate.
 :::
 
 ## Cascaded versus end-to-end
@@ -183,7 +190,7 @@ This is a state-synchronisation problem between two systems with different clock
     "title": "End-to-end speech-to-speech",
     "items": [
       "Audio in, audio out — one model",
-      "Preserves prosody, emotion, timing",
+      "Preserves prosody (rhythm and intonation), emotion, timing",
       "Lower latency; no intermediate boundaries",
       "Harder to moderate, log, and integrate with tools",
       "Less control over exactly what is said"
@@ -215,7 +222,7 @@ Voice load differs from text load in ways that matter for capacity planning:
 | **Turn-taking anomalies** | Both talking, or long awkward gaps |
 | **Session drop rate** | Network and infrastructure health |
 
-**Audio underruns deserve special attention.** If TTS can't keep ahead of playback, the audio gaps — and a gap mid-word is far more jarring than a slightly later start. The mitigation is a small output buffer: hold 200 ms of synthesised audio before starting playback, trading a little initial latency for robustness against synthesis jitter. It's the same [jitter buffer](../02-building-blocks/realtime.html) reasoning as any streaming media system.
+**Audio underruns deserve special attention.** An underrun is playback running out of audio. If TTS can't keep ahead of playback, the audio has gaps — and a gap mid-word is far more jarring than a slightly later start. The mitigation is a small output buffer: hold 200 ms of synthesised audio before starting playback, trading a little initial latency for robustness against synthesis jitter. It's the same [jitter buffer](../02-building-blocks/realtime.html) reasoning as any streaming media system.
 
 :::exercise Budget a voice agent
 A phone support agent: answers calls, looks up account details, and can process refunds.

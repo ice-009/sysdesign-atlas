@@ -41,6 +41,8 @@ That ratio — often called the machine balance — is the whole story. **A work
 
 **Arithmetic intensity** is how much calculating an operation does per byte it reads — operations divided by bytes moved. Compare that single number against the machine's 330 and you immediately know which resource is your limit: below it you're waiting on memory, above it you're waiting on the maths.
 
+Plot achieved throughput against intensity and you get the **roofline**. Throughput climbs as intensity rises, because each byte fetched feeds more work. Then it hits a flat ceiling — the chip's peak compute — and stops climbing. The corner where the slope meets the ceiling is the **ridge point**, at the machine balance of ~330.
+
 ```viz
 {
   "type": "axes",
@@ -91,12 +93,12 @@ Now compute it for the two phases.
 
 At batch size 1, a GPU rated for 1,000 TFLOP/s delivers about 3 TFLOP/s of useful work — **0.3% utilisation**. You are paying for a supercomputer to run a memory copy.
 
-Every technique in inference serving — continuous batching, chunked prefill, speculative decoding, MoE routing — is an attempt to raise this one number. And it explains why the answer to "our GPU is slow" is almost never "buy a faster GPU": you are not using the one you have.
+Every technique in inference serving — continuous batching, chunked prefill, speculative decoding, MoE routing, all covered in later lessons — is an attempt to raise this one number. And it explains why the answer to "our GPU is slow" is almost never "buy a faster GPU": you are not using the one you have.
 :::
 
 ## Decode latency, from first principles
 
-Because decode is bandwidth-bound, per-token latency follows directly from the weight bytes.
+Because decode is bandwidth-bound, per-token latency — called **TPOT**, time per output token — follows directly from the weight bytes: every token requires reading every weight once, so the time is however long that read takes.
 
 :::derive Time per output token
 ```
@@ -114,7 +116,8 @@ Because decode is bandwidth-bound, per-token latency follows directly from the w
      17.5e9 / 3e12 =  5.8 ms per token    ≈ 170 tokens/s
 
    Reality check: multiply by ~1.3-1.6 for attention over the KV
-   cache, kernel launch overhead, and collective communication.
+   cache, kernel launch overhead, and collective communication
+   (the GPUs exchanging partial results every layer).
      → ~8-9 ms per token in practice, ~110-125 tokens/s
 ```
 :::
@@ -122,12 +125,12 @@ Because decode is bandwidth-bound, per-token latency follows directly from the w
 Three conclusions that fall straight out:
 
 1. **Quantization is a latency optimisation, not just a memory one.** Halving the bytes halves the time, because the bottleneck is bytes.
-2. **Tensor parallelism reduces latency for a single request** — unusual, since parallelism normally buys throughput. It works here because each GPU reads only its slice, in parallel.
+2. **Tensor parallelism reduces latency for a single request.** Tensor parallelism splits every weight matrix into slices, one per GPU. That is unusual, since parallelism normally buys throughput (more requests at once) rather than speed for one request. It works here because each GPU reads only its slice, in parallel, so each token needs a quarter of the read time on four GPUs.
 3. **Batch size does not change TPOT.** The same weight read serves the whole batch, so 64 users each get ~8 ms/token while total throughput is 64× higher. This is the most counter-intuitive fact in serving, and the reason throughput is nearly free until memory runs out.
 
 ## Time to first token
 
-TTFT is a different calculation, because prefill is compute-bound.
+**TTFT** — time to first token, how long the user waits before anything appears — is a different calculation, because it is mostly prefill, and prefill is compute-bound.
 
 :::derive TTFT for a long prompt
 ```
@@ -151,7 +154,7 @@ TTFT is a different calculation, because prefill is compute-bound.
 | 32,000 tokens | ~1.9 s | Users feel this |
 | 128,000 tokens | ~7.5 s | Plus quadratic attention on top |
 
-**TTFT scales with prompt length; TPOT does not.** So a RAG system that stuffs 30,000 tokens of retrieved context into every prompt has made a TTFT decision, not a quality decision — and it should be measured as one.
+**TTFT scales with prompt length; TPOT does not.** So a RAG system (retrieval-augmented generation: fetch relevant documents and paste them into the prompt) that stuffs 30,000 tokens of retrieved context into every prompt has made a TTFT decision, not just a quality decision. Every user now waits for 30,000 tokens of prefill before seeing a word, and that wait should be measured.
 
 ## Putting it together: what one GPU serves
 
@@ -212,14 +215,14 @@ Bigger batches raise arithmetic intensity, which raises throughput, which lowers
 ```
 :::
 
-**Utilisation is the dominant term.** Halving your utilisation doubles your unit cost, which is why traffic shaping, batch lanes, and multi-tenancy matter far more to margin than a 10% kernel improvement. This gets developed in the [AI cost model](../06-ai-infrastructure/ai-cost-model.html).
+**Utilisation is the dominant term.** You pay for the GPU-hour whether the GPU is busy or idle, so halving your utilisation doubles your unit cost. That is why keeping GPUs busy — smoothing traffic peaks, filling quiet hours with batch jobs, sharing one deployment across many customers — matters far more to margin than a 10% faster kernel. This gets developed in the [AI cost model](../06-ai-infrastructure/ai-cost-model.html).
 
 :::trap Comparing GPUs on TFLOPS
 For inference, peak TFLOPS is close to irrelevant — decode never gets near it. The numbers that predict your serving performance are:
 
 1. **Memory bandwidth** — sets TPOT
 2. **Memory capacity** — sets concurrency
-3. **Interconnect bandwidth** — sets how well tensor parallelism scales
+3. **Interconnect bandwidth** (the links between GPUs) — sets how well tensor parallelism scales
 
 A GPU with 2× the FLOPS and the same bandwidth will decode at the *same speed*. One with 1.5× the bandwidth is 1.5× faster on the workload that matters. Vendors lead with FLOPS because it's the larger number.
 :::

@@ -36,11 +36,11 @@ Structurally similar to [Instagram](instagram.html), but three things differ and
    FANOUT: 8,000 posts/s × 200 followers = 1.6M feed writes/s
 ```
 
-**1.6M feed writes/s is the headline number.** It's tractable with a partitioned Redis fleet, but it means fanout workers are a first-class service with their own capacity planning — not a background job.
+**1.6M feed writes/s is the headline number.** It's tractable with a partitioned Redis fleet, but it means the fanout workers can't be treated as a background job that runs whenever there's spare capacity. They're a core service: you size them for peak, monitor their backlog, and page someone when they fall behind, because a backlog means followers see posts late.
 
 ## Phase 1 — Posts and timelines
 
-Same foundation as Instagram: posts in a wide-column store partitioned by `user_id` with `created_at` clustering (so "recent posts by X" is a single-partition range scan), follows indexed both ways, feeds precomputed into Redis sorted sets.
+Same foundation as Instagram. Posts live in a wide-column store like Cassandra, partitioned by `user_id` — so all of one user's posts sit together on the same nodes. Within that partition they're stored sorted by `created_at` (the *clustering* order), so "recent posts by X" is one sequential read from a single place. Follows are indexed both ways, and feeds are precomputed into Redis sorted sets.
 
 ```diagram
    posts     PARTITION user_id, CLUSTER created_at DESC   (Cassandra)
@@ -71,7 +71,7 @@ New structure Instagram doesn't have. A post can be:
 
 **But pointers cost you a hydration hop.** Rendering a timeline of retweets means fetching the originals too. Batch them, and cache originals hard — a viral post is referenced by millions of retweets, so it's the hottest possible cache key.
 
-**Thread rendering** is a recursive walk that you must bound. Fetch the parent chain to a fixed depth (say 5) and lazy-load the rest. An unbounded thread walk is a latency cliff waiting for a pathological thread.
+**Thread rendering** is a recursive walk that you must bound: to show a reply in context, you fetch its parent, then that post's parent, and so on. Fetch the parent chain to a fixed depth (say 5) and lazy-load the rest only if the user scrolls up. Without a limit, one pathological thread — say a 3,000-reply chain — means 3,000 sequential lookups before the page can render.
 
 ## Phase 3 — Real-time delivery
 
@@ -91,7 +91,7 @@ Instagram's feed can be seconds stale. Twitter's is expected to update live.
 - The read path stays exactly one code path — no divergence between "live" and "loaded" content.
 - A dropped real-time message is harmless; the next refresh corrects it.
 
-This is [SSE](../building-blocks/realtime.html) territory rather than WebSockets — delivery is server-to-client only, and SSE gives you automatic reconnection with replay for free.
+This is [SSE](../building-blocks/realtime.html) territory rather than WebSockets. Delivery only goes server-to-client, which is exactly what SSE does. And SSE gives you two things for free: the browser reconnects automatically after a drop, and on reconnect it tells the server the ID of the last event it received, so the server can replay anything missed.
 
 ## Phase 4 — Trending
 
@@ -130,8 +130,8 @@ The moment the timeline stops being chronological, the architecture shifts.
 
 **Consequences worth naming:**
 
-- You no longer need every post materialized in order — you need a good candidate pool, which relaxes the fanout requirement significantly.
-- Scoring must fit the latency budget, so features are precomputed offline and only the final scoring runs online. This is **retrieve-then-rerank**, the same pattern as [search](../building-blocks/search.html).
+- You no longer need every post materialized in order — you need a good candidate pool. That relaxes the fanout requirement significantly: missing a few posts from the pool, or adding them late, is fine, because the model was only ever going to show the best 20 anyway.
+- Scoring must fit the latency budget. The model's inputs (*features* — things like "how often does this viewer like this author") are computed ahead of time in batch jobs, so at request time only the final scoring step runs. This is **retrieve-then-rerank**, the same pattern as [search](../building-blocks/search.html).
 - Candidates can come from sources beyond your follow graph — engagement-based recommendations, topic matches — which is how "posts you might like" appears in a following feed.
 
 :::goat The reframe that scores

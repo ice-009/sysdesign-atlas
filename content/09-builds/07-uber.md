@@ -57,9 +57,13 @@ A 4-second-old position is already stale. Durability here is worth almost nothin
                     BYRADIUS 3 km ASC COUNT 20
 ```
 
-Redis GEO is [geohash](../building-blocks/geospatial.html) over a sorted set — the right structure for exactly this.
+Redis GEO turns each latitude/longitude into a [geohash](../building-blocks/geospatial.html) — a number where nearby places get nearby values — and stores it in a sorted set. "Drivers near me" then becomes a fast range lookup over those numbers, which is exactly the query matching needs.
 
-**Three write reductions worth naming:** adaptive frequency (a stationary driver doesn't need 4-second updates), skip the index write when the driver hasn't left their cell, and batch from the connection tier rather than one write per tick.
+**Three write reductions worth naming:**
+
+- **Adaptive frequency.** A driver parked at a stand doesn't need 4-second updates; send less often when they aren't moving.
+- **Skip writes that change nothing.** The index groups positions into small grid squares (cells). If a driver is still in the same cell, a nearby-driver search would return the same answer, so the index write can be skipped.
+- **Batch writes.** The servers holding driver connections collect a batch of position updates and send them to Redis together, instead of one network call per driver per tick.
 
 **Shard by city.** Positions in Pune are never queried alongside Berlin. Geographic sharding gives perfect locality — the query and the data are both inherently local, and cross-region queries essentially don't exist.
 
@@ -100,7 +104,7 @@ WHERE driver_id=:d AND status='AVAILABLE';
 
 Every transition is a **conditional update guarded by current state**, so a duplicate request from a flaky mobile network is a no-op rather than a double transition. Every transition is durable before it's acknowledged. Every waiting state has a timeout.
 
-**After the pivot — once the ride has happened — you roll forward, never back.** If payment fails, the trip stays in `PAYMENT_PENDING` and retries. The ride physically occurred; there's nothing to compensate.
+**After the pivot — the point past which the work can't be undone, here the moment the ride has happened — you roll forward, never back.** If payment fails, the trip stays in `PAYMENT_PENDING` and retries. The ride physically occurred; there's nothing to compensate.
 
 ## Phase 5 — Live tracking
 
@@ -121,8 +125,8 @@ A channel per active trip with exactly two subscribers. Fanout is bounded by *tr
 | Shard geo by city | Global index | Queries are inherently local; perfect locality |
 | Rank by ETA | Straight-line distance | Rivers and one-way systems break Euclidean assumptions |
 | Two-stage retrieve-then-rank | Route to all candidates | Routing calls are expensive; bound them to ~20 |
-| Conditional UPDATE for assignment | Distributed lock | CAS is atomic, fenced, and simpler |
-| Offer TTL | Explicit rollback | Expiry *is* the compensating action |
+| Conditional UPDATE for assignment | Distributed lock | Compare-and-set (change only if still `AVAILABLE`) is atomic, can't be overtaken by a slow server, and is simpler |
+| Offer TTL | Explicit rollback | When an offer expires the driver becomes available again — the expiry itself undoes the reservation |
 | Forward recovery after ride | Compensating transaction | The ride happened; it can't be undone |
 
 ## What you'd cut for v1

@@ -46,7 +46,12 @@ A normal index maps *document → contents*. An **inverted** index maps *term �
    Query "quick fox" → intersect [1,2] ∩ [1,2] = docs 1, 2
 ```
 
-A query becomes a set intersection over pre-sorted postings lists — extremely fast, and independent of corpus size in the way a scan is not. Postings also store term **positions** (to support phrase queries: "quick fox" as an exact phrase requires positions to be adjacent) and **frequencies** (for ranking).
+Each term's list of document IDs is called its **postings list**, and each list is kept sorted by document ID. A query becomes a set intersection over those lists: walk "quick" and "fox" side by side and keep the IDs that appear in both. That's extremely fast, and the work depends on how long those two lists are — not on how many documents exist in total, which is what a scan pays for.
+
+Postings also store two extra things per document:
+
+- **Positions** — where in the document each term appears. These support phrase queries: "quick fox" as an exact phrase only matches if "fox" sits at the position right after "quick".
+- **Frequencies** — how many times the term appears in that document, which ranking uses (see below).
 
 ## The analysis pipeline
 
@@ -71,23 +76,28 @@ Text is transformed before indexing, and the *same* transformation is applied to
 
 **Stemming** chops to a crude root (`running` → `run`) — fast, imperfect (`universal` → `univers`). **Lemmatization** uses a dictionary for real base forms (`feet` → `foot`, `better` → `good`) — accurate, slower.
 
-**Stop word removal** is now often skipped: it breaks phrase queries ("to be or not to be" becomes nothing) and modern ranking already discounts common words automatically.
+**Stop word removal** — dropping very common words like "the", "to", "be" — is now often skipped, for two reasons. It breaks phrase queries: "to be or not to be" is made entirely of stop words, so it becomes an empty query. And it isn't needed any more, because modern ranking (IDF, below) already gives common words almost no weight.
 
-**Synonyms** and **n-grams** (for substring/typo matching) can be layered in. Edge n-grams — indexing `sys`, `syst`, `syste`, `system` — are how prefix autocomplete is often served.
+**Synonyms** and **n-grams** can be layered in. An n-gram is a short run of characters cut from a word — `sys`, `yst`, `ste` from "system" — and indexing those lets a query match part of a word or survive a typo. **Edge n-grams** are the ones cut from the start of the word — indexing `sys`, `syst`, `syste`, `system` — so a user who has typed only "syst" already finds "system". That's how prefix autocomplete is often served.
 
 ## Relevance ranking
 
-Matching gives you a candidate set; ranking decides the order, and ranking is the product.
+Matching gives you a candidate set — every document that contains the query terms. Ranking decides the order. And ranking is the product: users only look at the first few results, so a search that finds the right document but puts it on page 3 has failed.
 
 **TF-IDF** — the classic intuition:
 - **Term Frequency** — a term appearing often in a document suggests the document is about it.
 - **Inverse Document Frequency** — a term appearing in *few* documents is more discriminating. Matching "the" tells you nothing; matching "raft" tells you a lot.
 
-**BM25** is the modern default (it's what Elasticsearch and Lucene use). It refines TF-IDF in two important ways: term frequency **saturates** (the 50th occurrence of a word adds almost nothing over the 10th, which stops keyword stuffing from winning), and it normalizes for **document length** so a short, focused document isn't beaten by a long rambling one that happens to mention the term more times.
+**BM25** is the modern default (it's what Elasticsearch and Lucene use). It refines TF-IDF in two important ways:
 
-**Beyond text relevance**, production search blends in signals that matter more to users than lexical matching: recency, popularity/engagement, personalization, geographic distance, and business rules. A typical architecture retrieves a few hundred candidates cheaply with BM25, then re-ranks them with an expensive model — **retrieve then rerank**, which is worth naming.
+- **Term frequency saturates.** The 50th occurrence of a word adds almost nothing over the 10th. Without this, a page that repeats "cheap flights" 500 times (keyword stuffing) would outrank a genuinely useful page.
+- **It normalizes for document length.** A long document mentions most words more often simply because it has more words. BM25 adjusts for that, so a short, focused document isn't beaten by a long rambling one that happens to mention the term more times.
 
-**Vector / semantic search** turns text into a list of numbers positioned so that similar meanings land near each other, then finds the closest ones — matching meaning rather than words — "how do I fix a flat tire" matches a document about "repairing a puncture." Modern systems combine both: **hybrid search** runs BM25 and vector retrieval in parallel and fuses the rankings, because lexical search still wins on exact identifiers, names, and rare terms.
+**Beyond text relevance**, production search blends in signals that often matter more to users than whether the words match (**lexical** matching): recency, popularity/engagement, personalization, geographic distance, and business rules. Scoring every document with all of those would be too slow, so a typical architecture works in two stages. First it retrieves a few hundred candidates cheaply with BM25. Then it re-orders just those few hundred with an expensive model. This pattern is called **retrieve then rerank**, and it's worth naming in an interview.
+
+**Vector / semantic search** matches meaning rather than words. Each piece of text is turned into a list of numbers (an *embedding*), positioned so that texts with similar meanings land near each other. A query is turned into numbers the same way, and the search finds the closest documents. So "how do I fix a flat tire" matches a document about "repairing a puncture" even though they share no words.
+
+Modern systems combine both. **Hybrid search** runs BM25 and vector retrieval in parallel and merges the two ranked lists into one, because keyword search still wins on exact identifiers, names, and rare terms — a vector search for error code `E1042` may happily return `E1043`.
 
 ## Architecture
 
@@ -105,12 +115,12 @@ Search engines shard the index and replicate each shard:
 
 Two consequences worth stating:
 
-- Search is inherently **scatter-gather**, so latency is the slowest shard's — [tail amplification](../01-fundamentals/latency-throughput.html) applies, and shard count is a latency/throughput tradeoff, not just a capacity one.
-- Deep pagination is brutal: page 100 at 10/page means every shard must return 1,000 results for merging. Prefer `search_after`/cursor pagination over offsets, and cap how deep users can page.
+- Search is inherently **scatter-gather**: every query goes out to every shard, and the answer can't be returned until the last shard replies. So the query is as slow as the slowest shard. With 20 shards, the odds that *one* of them is having a slow moment are much higher than with 2 — this is [tail amplification](../01-fundamentals/latency-throughput.html). That means adding shards isn't free: more shards hold more data, but each query waits on more of them.
+- Deep pagination is brutal. Page 100 at 10 results a page means every shard must send its top 1,000 results to the coordinator, which merges them all just to show 10. Prefer `search_after`/cursor pagination over offsets — instead of "skip 990 results", the client says "give me the 10 after the last one I saw", so each shard only sends 10. And cap how deep users can page.
 
 Documents are written into **segments** — self-contained chunks of index that, once written, are never modified, only merged together later. Because nothing changes in place, readers never need locks and caching is trivial. The cost is that an update is really "mark the old one deleted, insert a new one", and the space isn't reclaimed until a merge runs.
 
-**Near-real-time, not real-time:** newly indexed documents become visible only after a *refresh* (typically ~1 s in Elasticsearch). Knowing that search is eventually consistent by design — and that forcing per-write refreshes destroys throughput — is a good depth signal.
+**Near-real-time, not real-time:** a newly indexed document isn't searchable straight away. It becomes visible only after the next *refresh*, when the engine turns recently buffered documents into a searchable segment (typically every ~1 s in Elasticsearch). You could force a refresh after every write, but each refresh creates a tiny segment, and thousands of tiny segments per second destroy throughput. So search is eventually consistent by design — and saying so in an interview shows you understand how the engine actually works.
 
 ## Keeping the index in sync
 
@@ -118,7 +128,7 @@ The search index is a **derived** store; the database is the source of truth. Ge
 
 **Dual write (avoid).** The application writes to both the DB and the index. If the second write fails, they diverge permanently, and there's no self-healing.
 
-**[Outbox / CDC](../04-data/cdc-outbox.html) (correct).** Write to the database; a relay reads the transaction log or an outbox table and updates the index asynchronously.
+**[Outbox / CDC](../04-data/cdc-outbox.html) (correct).** The application writes only to the database. A separate process (a *relay*) then reads the changes and updates the index asynchronously. It finds the changes either in the database's own transaction log (the WAL — every committed change, in order) or in an *outbox* table the application writes "this post changed" rows into, in the same transaction as the real change.
 
 ```diagram
    app → DB (source of truth)
@@ -127,11 +137,15 @@ The search index is a **derived** store; the database is the source of truth. Ge
        CDC relay → transform → bulk index → search cluster
 ```
 
-Guarantees the index converges to the database, survives index downtime (events queue up), and lets you rebuild the entire index from scratch by replaying — which you *will* need to do when the mapping changes.
+This gives you three things:
+
+- **The index always catches up.** Every committed change is in the log, so the index ends up matching the database even if the relay falls behind for a while.
+- **It survives index downtime.** If the search cluster is down, changes simply queue up and are applied when it returns.
+- **You can rebuild from scratch** by replaying the changes. You *will* need to, whenever the **mapping** changes — the mapping is the index's schema: which fields exist, their types, and which analyzer each uses.
 
 **Bulk, don't trickle.** Indexing one document per request is an order of magnitude more expensive than batching. Buffer for a second or a thousand documents and submit in bulk.
 
-**Reindexing strategy.** Analyzers and mappings change and can't always be applied in place. The standard pattern: build a new index alongside the old, then atomically flip an **alias** from `posts_v1` to `posts_v2`. Zero downtime, instant rollback.
+**Reindexing strategy.** Analyzers and mappings can't always be changed on an existing index — if you switch the stemmer, every already-indexed term is wrong. The standard pattern: build a new index alongside the old one and fill it. The application never queries an index by its real name; it queries an **alias** (a pointer name like `posts`). When the new index is ready, atomically flip the alias from `posts_v1` to `posts_v2`. Zero downtime, and rollback is just flipping it back.
 
 :::interview State the consistency boundary
 "The search index is derived and eventually consistent — typically a second or two behind, occasionally more under load. That's fine for discovering posts, but it means a user might publish and not immediately find their own post in search. If the product needs that, I'd read the user's own recent items from the primary database and merge them into the results rather than making the whole index synchronous."

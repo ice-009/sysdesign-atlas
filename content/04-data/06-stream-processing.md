@@ -95,6 +95,8 @@ That last question has exactly three answers, and choosing among them is a produ
 | **Side output** | Route late records to a separate stream for inspection or manual handling | Anything where you need to know how much you're losing |
 | **Allowed lateness + retract** | Keep window state open longer; re-emit a corrected result that supersedes the earlier one | Billing, analytics that must eventually be exact |
 
+"Retract" means withdrawing a result you already published. If the 10:00–10:05 window first reported 41 clicks and the late record arrives, you send "ignore 41, the answer is 42" — so anything downstream must be able to overwrite a number it has already received.
+
 :::goat The tradeoff to state explicitly
 **Watermark delay is a dial between latency and completeness, and there is no setting that gives you both.**
 
@@ -127,20 +129,20 @@ Unbounded streams have to be cut into finite chunks before you can aggregate. Fo
      [everything]                 "every 1,000 events" or a custom rule
 ```
 
-**Sliding windows are a state multiplier people miss.** A 1-hour window sliding every minute means each event belongs to 60 windows, so you hold 60× the state. At scale this is the difference between a job that fits in memory and one that doesn't. If you need per-minute updates over an hour, an incremental aggregation over a tumbling window is usually far cheaper than a true sliding window.
+**Sliding windows are a state multiplier people miss.** A 1-hour window sliding every minute means each event belongs to 60 windows, so you hold 60× the state. At scale this is the difference between a job that fits in memory and one that doesn't. If you need per-minute updates over an hour, it's usually far cheaper to keep one-minute tumbling totals and add up the latest 60 of them each minute. Each event then touches one small counter instead of 60 windows.
 
-**Session windows are the expensive ones** because boundaries are data-dependent — you cannot know a session has ended until the gap elapses, and a late event can *merge two previously separate sessions*, which means retracting both results and emitting a combined one.
+**Session windows are the expensive ones** because boundaries are data-dependent — you cannot know a session has ended until the gap elapses. Worse, a late event can *merge two previously separate sessions*. Say a user was active 09:00–09:20 and 09:45–10:00, so you reported two sessions; then a late event stamped 09:35 arrives and closes the gap. Now you must retract both results and emit one combined session.
 
 ## State, and why it dominates operations
 
-A stateless map is easy. Everything interesting in streaming is stateful: aggregations, joins, deduplication, session tracking. That state can be enormous — a job tracking 100 million users' sessions holds 100 million entries — and it must survive failure.
+A stateless step — one that transforms each event on its own, like converting a currency field or dropping bot traffic — is easy. Everything interesting in streaming is stateful, meaning it must remember something between events: aggregations, joins, deduplication, session tracking. That state can be enormous — a job tracking 100 million users' sessions holds 100 million entries — and it must survive failure.
 
 ```viz
 {
   "type": "stack",
   "caption": "State management is most of what a stream processor does for you.",
   "layers": [
-    { "label": "Local state store", "sub": "RocksDB on local disk, hot path", "accent": "#38bdf8" },
+    { "label": "Local state store", "sub": "RocksDB on local disk, read and written per event", "accent": "#38bdf8" },
     { "label": "Changelog", "sub": "every mutation appended to a durable log", "accent": "#a78bfa" },
     { "label": "Checkpoint / snapshot", "sub": "periodic consistent cut to object storage", "accent": "#4ade80" },
     { "label": "Recovery", "sub": "restore snapshot, replay log from that offset", "accent": "#fbbf24" }
@@ -148,9 +150,9 @@ A stateless map is easy. Everything interesting in streaming is stateful: aggreg
 }
 ```
 
-The critical property is that **the state snapshot and the input offset must be consistent with each other**. Restoring state from 10:00 while resuming input from 10:05 silently loses five minutes of updates; resuming from 09:55 double-counts five minutes. The snapshot must record exactly which offsets it includes.
+The critical property is that **the state snapshot and the input offset must be consistent with each other**. The input offset is your position in the input stream — "I've processed up to message 5,000,000 in partition 3". After a crash you restore the saved state and resume reading from the saved offset, so the two must describe the same moment. Restoring state from 10:00 while resuming input from 10:05 silently loses five minutes of updates; resuming from 09:55 double-counts five minutes. The snapshot must record exactly which offsets it includes.
 
-Flink does this with the **Chandy–Lamport distributed snapshot** algorithm: inject a barrier into the stream, have every operator snapshot its state when the barrier passes, and you get a consistent cut across the whole distributed job without stopping it. This is the same idea as a [consistent snapshot](transactions-isolation.html) in a database, applied to a dataflow graph.
+Flink does this with the **Chandy–Lamport distributed snapshot** algorithm. It injects a special marker record, a **barrier**, into the input streams. Each operator saves its state at the moment the barrier reaches it, then passes the barrier on. Because every operator saves "everything before the barrier, nothing after it", the saved pieces together form a consistent cut — a snapshot of the whole distributed job at one logical point in the stream — without stopping it. This is the same idea as a [consistent snapshot](transactions-isolation.html) in a database, applied to a dataflow graph.
 
 ## "Exactly-once" — what it actually means
 
@@ -182,8 +184,8 @@ Exactly-once covers state managed *by the framework* and sinks that participate 
 
 For external effects there are exactly two correct options:
 
-1. **A transactional sink** that participates in the checkpoint — Kafka transactions, a two-phase-commit sink, or writing to a store that supports atomic offset-plus-data commits.
-2. **[Idempotent](../03-distributed/idempotency.html) writes** — upsert by a deterministic key, or deduplicate on the receiving side with an idempotency key.
+1. **A transactional sink** that participates in the checkpoint — Kafka transactions, a two-phase-commit sink, or writing to a store that can save your results and the input offset in one transaction (so after a crash, either both are saved or neither is).
+2. **[Idempotent](../03-distributed/idempotency.html) writes** — upsert by a deterministic key (e.g. write the count for `video=42, hour=10:00` to that exact key, so a replay overwrites it with the same value instead of adding a second row), or deduplicate on the receiving side with an idempotency key.
 
 If neither applies, you have at-least-once, and you should design for it explicitly rather than assume the framework covered you.
 :::
@@ -195,7 +197,7 @@ Joining two unbounded streams raises a question a batch join never has to answer
 | Join type | Mechanism | Cost |
 |---|---|---|
 | **Stream–stream (windowed)** | Buffer both sides for a bounded interval; emit matches within it | State proportional to window × rate on both sides |
-| **Stream–table** | Enrich each event from a materialised lookup table | Table must be replicated to every task; watch for skew |
+| **Stream–table** | Enrich each event from a materialised lookup table | Table must be copied to every parallel task; watch for skew (a few very hot keys overloading one task) |
 | **Temporal / versioned join** | Join against the version of the table *as of the event's timestamp* | Requires versioned state; the correct choice for prices, rates, and config |
 
 The temporal join is the one that's usually needed and rarely used. If you join an order stream against a `currency_rates` table, joining against the *current* rate is wrong — you want the rate that was in effect when the order was placed. Replaying the job a month later with a plain lookup gives different (and incorrect) results; a temporal join gives the same answer forever. **Reproducibility on replay is the test for whether your join is correct.**
@@ -211,7 +213,7 @@ The temporal join is the one that's usually needed and rarely used. If you join 
 | **A consumer loop you wrote** | Whatever you build | Genuinely fine for stateless or small-state transforms — don't reach for a cluster to filter a topic |
 
 :::goat Know when not to stream
-Streaming buys **low latency on unbounded data**. It costs a great deal of operational complexity: state management, checkpointing, backfills, schema evolution on a running job, and debugging a system where you cannot easily re-run yesterday.
+Streaming buys **low latency on unbounded data**. It costs a great deal of operational complexity: state management, checkpointing, backfills (re-running old data through the job after a bug fix), schema evolution on a running job, and debugging a system where you cannot easily re-run yesterday.
 
 A very large fraction of "real-time" requirements are satisfied by a batch job every five minutes, which is dramatically simpler to build, test, backfill, and reason about. Ask what the latency requirement actually is and who is harmed by a five-minute delay — often nobody is, and the honest answer is that batch is correct here.
 

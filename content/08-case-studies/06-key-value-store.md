@@ -31,7 +31,7 @@ This is the *systems* question — no product to reason about, just distributed 
 - No single point of failure — a symmetric, peer-to-peer design.
 - Low latency: p99 under ~10 ms.
 
-**Clarifying questions:** Availability or consistency priority? Value size range? Do we need range scans (a big fork — that requires an ordered partitioner)? Single or multi-region?
+**Clarifying questions:** Availability or consistency priority? Value size range? Do we need range scans like "all keys from `user:100` to `user:200`" (a big fork — that requires an ordered partitioner, which places keys by their sorted order rather than by hash)? Single or multi-region?
 
 ## 2. Estimation
 
@@ -66,7 +66,7 @@ Knowing which resource sizes the cluster is a useful thing to state — it tells
 
 **Why virtual nodes are non-negotiable here:** without them, a node failure dumps all its keys onto exactly one successor, which may then also fail — cascading around the ring. With 200 vnodes, the load spreads across the whole cluster.
 
-**Membership** propagates by [gossip](../03-distributed/gossip.html) — no coordinator, O(1) messages per node, converges in log(N) rounds. Every node learns the full ring, so any node can route any request. That's what makes the system symmetric: **there are no special nodes.**
+**Membership** (which nodes are in the cluster, and where they sit on the ring) propagates by [gossip](../03-distributed/gossip.html): every second or so, each node swaps what it knows with a few random peers. There's no coordinator, each node sends only a constant handful of messages per round, and news reaches all nodes in about log(N) rounds — around 10 rounds for 750 nodes. Every node learns the full ring, so any node can route any request. That's what makes the system symmetric: **there are no special nodes.**
 
 ## 4. Replication
 
@@ -101,7 +101,11 @@ Full treatment in [Quorums](../03-distributed/quorums.html). The key points to s
 
 **Tunable per operation.** A shopping cart write uses W=1 (fastest, most available). A read of a config value uses R=3 to be safer. This is a *per-request* dial, not a cluster setting — and that flexibility is a headline feature.
 
-**What it does NOT give you:** linearizability. Concurrent writes still conflict. A failed write can leave a value on one replica that surfaces later. Reads can go backwards. Being precise about this — rather than claiming "R+W>N means strong consistency" — is what separates a good answer from a memorized one.
+**What it does NOT give you:** linearizability — the guarantee that the system behaves like a single copy, where once any read sees a new value, every later read does too. Quorums fall short in three ways:
+
+- **Concurrent writes still conflict.** Two writes at once can each reach a different quorum, leaving no single "latest" value.
+- **A failed write can surface later.** A write that reached 1 replica instead of the required 2 is reported as failed — but that replica still has the value, and a later read may return it.
+- **Reads can go backwards.** While a write is still spreading, one read's quorum may include the new value and the next read's quorum may not, so a client sees the new value and then the old one. Being precise about this — rather than claiming "R+W>N means strong consistency" — is what separates a good answer from a memorized one.
 
 ## 6. Conflict resolution — vector clocks
 
@@ -117,13 +121,14 @@ Two clients write concurrently to the same key. Both succeed on different quorum
    Client A writes → [(n1, 1)]
    Client B writes concurrently → [(n2, 1)]
 
-   Comparing: neither dominates → CONCURRENT
+   Comparing: neither dominates (neither has seen
+   everything the other has) → CONCURRENT
    → store BOTH as siblings; return both on read
    → the client (or application) merges and writes back,
      which collapses them: [(n1,1),(n2,1),(n3,1)]
 ```
 
-**The shopping cart is the canonical example:** merge by union. A partition might resurrect a removed item, but it can never lose an added one. That asymmetry is a deliberate business decision — a spurious item is a minor annoyance; a lost purchase is lost revenue. Framing it as a *product* choice rather than a technical one is a strong move.
+**The shopping cart is the canonical example:** merge by union — the merged cart contains every item in either version. The catch: if you removed an item on one side of a network partition while the other side still had it, the union puts it back. So a partition might resurrect a removed item, but it can never lose an added one. That asymmetry is a deliberate business decision — a spurious item is a minor annoyance; a lost purchase is lost revenue. Framing it as a *product* choice rather than a technical one is a strong move.
 
 **The cost:** vectors grow with the number of writers. Prune the oldest entries past a threshold, accepting rare false "concurrent" verdicts. Modern systems often prefer [CRDTs](../03-distributed/crdts.html), which merge automatically without surfacing siblings — worth mentioning as the evolution of this idea.
 
@@ -158,11 +163,11 @@ This is a **sloppy quorum** — it keeps writes succeeding during failures, at t
 
 Data exchanged is proportional to the number of *differences*, not the dataset size. This is what makes background repair affordable across a petabyte.
 
-**Failure detection** uses gossip with indirect probing and a suspect state ([SWIM-style](../03-distributed/gossip.html)) — a GC-paused node shouldn't be evicted, and a single bad network path shouldn't look like a dead node.
+**Failure detection** uses gossip with indirect probing and a suspect state ([SWIM-style](../03-distributed/gossip.html)). If node A can't reach node B, it asks a few other nodes to try B too (indirect probing), and B is first marked "suspect" rather than dead, with time to answer. This matters because a node frozen for a second by a garbage-collection pause shouldn't be evicted, and a single bad network link between A and B shouldn't make B look dead to everyone.
 
 ## 8. Storage engine per node
 
-[LSM tree](../04-data/storage-engines.html) — writes append to a memtable plus WAL, flush to immutable SSTables, compact in the background.
+[LSM tree](../04-data/storage-engines.html). Each write goes into a **memtable** (a sorted in-memory table) and is appended to a **WAL** (write-ahead log on disk, so a crash loses nothing). When the memtable fills, it's written out as an **SSTable** — a sorted file that is never modified afterwards. Background **compaction** merges SSTables together and throws away overwritten values.
 
 ```diagram
    WRITE:  WAL append (sequential) + memtable insert  → very fast
@@ -204,7 +209,7 @@ The [Bloom filter](../02-building-blocks/bloom-filters.html) per SSTable is esse
 
 **Follow-ups:**
 - *"How do you add a node?"* — it claims vnode positions, streams ranges from current owners, then the ring updates. Throttle the transfer; it's a lot of bytes.
-- *"Range scans?"* — not supported by a random partitioner. Requires an ordered partitioner, which reintroduces hot spots on sequential keys. A genuine architectural fork worth naming.
+- *"Range scans?"* — not supported by a random (hash) partitioner, because hashing scatters neighbouring keys across the ring. Requires an ordered partitioner, which reintroduces hot spots on sequential keys: if keys are timestamps, every new write lands at the end of the range, on the same node. A genuine architectural fork worth naming.
 - *"How would you add strong consistency?"* — put a [Raft group](../03-distributed/consensus.html) per partition instead of quorum replication. That's essentially the design of Spanner/CockroachDB, and it trades availability and latency for linearizability. Being able to describe *both* architectures and when each is right is a strong close.
 - *"Secondary indexes?"* — either local (query every partition — scatter-gather) or global (a separate index, eventually consistent). Both have real costs; there's no free version.
 

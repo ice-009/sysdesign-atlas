@@ -68,7 +68,7 @@ Some vocabulary first:
 - **Inheritance** is `class Car extends Vehicle`. Car *is a* Vehicle and gets its behaviour automatically.
 - **Composition** is `class Order { private DiscountPolicy discount; }`. Order *has a* DiscountPolicy and calls it.
 
-Inheritance gives you exactly one way for things to differ. As soon as your problem has two, the number of classes explodes:
+Inheritance gives you exactly one way for things to differ: each subclass is one variety. As soon as your problem has two independent ways to differ — say, notifications differ by *channel* (email, SMS, push) and separately by *priority* (urgent, normal) — you need one subclass for every combination, and the number of classes multiplies:
 
 ```diagram
    With inheritance, two things vary:      With composition, two things vary:
@@ -85,7 +85,7 @@ Inheritance gives you exactly one way for things to differ. As soon as your prob
    adding WhatsApp = 2 more                   composition → 9
 ```
 
-The rule interviewers listen for: **inherit only when the child really is a kind of the parent, and you expect the family to stay one level deep. Otherwise, hold a reference.**
+The rule interviewers listen for: **inherit only when the child really is a kind of the parent, and you expect the family to stay one level deep (no subclasses of subclasses). Otherwise, hold a reference** — give the class a field pointing at the other object and call it.
 
 ```java
 // is-a: a Car is a Vehicle. Fine — one axis, and a Car works
@@ -102,7 +102,7 @@ class Order {
 ```
 
 :::trap The opening that costs marks
-Asked to design a parking lot, many candidates start with `class Car extends Vehicle`, `class Bike extends Vehicle`, `class Truck extends Vehicle`. It isn't *wrong*, but it's the least interesting decision available, and if the three classes differ only by a size field you have written three classes to store one value.
+Asked to design a parking lot, many candidates start with `class Car extends Vehicle`, `class Bike extends Vehicle`, `class Truck extends Vehicle`. It isn't *wrong*, but it's the least interesting decision available. And if the only difference between the three classes is which size of spot they need, you've written three classes just to store one value.
 
 Say this instead: *"Vehicle types only differ by the size of spot they need, so I'd put a `VehicleSize` field on `Vehicle` rather than make a subclass for each — unless their behaviour differs, in which case I'd subclass."*
 
@@ -113,7 +113,7 @@ One sentence, and it shows more judgement than the whole hierarchy.
 
 An **interface** is a list of method names with no code behind them. Several classes can implement it, and code that uses the interface doesn't care which one it got.
 
-An interface earns its place when there is — now or clearly soon — **more than one implementation**. Not before. A `UserServiceInterface` with a single `UserServiceImpl` behind it is clutter, and experienced interviewers notice.
+An interface earns its place when there is — now or clearly soon — **more than one implementation**. Not before. A `UserServiceInterface` with a single `UserServiceImpl` behind it is clutter: it adds a file and a layer of indirection while giving you no choice to make. Experienced interviewers notice.
 
 How to find the real ones, in order:
 
@@ -161,11 +161,11 @@ record Money(long minorUnits, Currency currency) {
 }
 ```
 
-Two payoffs worth mentioning out loud. Value objects are **automatically safe to share between threads**, because nothing can change them. And they remove a whole family of bugs where a shared object is modified while someone else is using it. When the threading question arrives — and it will — "most of my model is immutable, so the only shared changing state is X" is a strong opening. See [Threads and races](concurrency-in-lld.html).
+Two payoffs worth mentioning out loud. Value objects are **automatically safe to share between threads**, because nothing can change them. And they remove a whole family of bugs where one piece of code modifies an object while another piece is still using it — for example, a `price` that changes underneath an order that was halfway through totalling it. When the threading question arrives — and it will — "most of my model is immutable (can't be changed after creation), so the only shared data that changes is X" is a strong opening. See [Threads and races](concurrency-in-lld.html).
 
 ## Enums can hold behaviour
 
-A small trick that reads as fluent, especially for pricing and for objects with states:
+A small trick that makes your code look fluent, especially for pricing and for objects with states. Instead of storing a bare enum and switching on it elsewhere, put the data and the logic on the enum itself:
 
 ```java
 enum VehicleSize {
@@ -178,7 +178,7 @@ enum VehicleSize {
 }
 ```
 
-The alternative is a `switch` on the enum copied into six different files — which is exactly the problem the Open/Closed principle exists to prevent. See [SOLID](solid.html).
+The alternative is a `switch (size)` copied into every file that needs to know whether a vehicle fits — and each new size means finding and editing all of them. That's exactly the problem the Open/Closed principle exists to prevent. See [SOLID](solid.html).
 
 ## Four questions to ask of every class you draw
 
@@ -186,7 +186,7 @@ Ten seconds each, and they catch most bad designs before you commit them to the 
 
 1. **What is its one job?** If you need the word "and" to answer, split it.
 2. **What rule does it protect?** If there isn't one, it may just be a value object — fine, but say so.
-3. **What does it depend on, and is that a concrete class or an interface?** Concrete is fine unless that thing really varies.
+3. **What does it depend on, and is that a concrete class or an interface?** Depending on a concrete class (a specific implementation like `SmtpMailer`) is fine unless that thing really varies — then it should be an interface.
 4. **If the interviewer adds a feature, does this class change, or does a new class appear?** "A new class appears" is the answer you want.
 
 :::exercise Two minutes

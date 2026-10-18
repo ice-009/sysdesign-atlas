@@ -84,7 +84,7 @@ Picture a bucket that holds up to *B* tokens and is topped up at *R* tokens per 
    └─────────────┘  no token → 429
 ```
 
-**Pro:** **allows bursts up to B while enforcing an average rate of R.** This matches real traffic, which is bursty by nature — a user opening a page fires 12 requests at once and that's legitimate. Only two values need storing (token count, last refill time), computed lazily on access.
+**Pro:** **allows bursts up to B while enforcing an average rate of R.** This matches real traffic, which is bursty by nature — a user opening a page fires 12 requests at once and that's legitimate. Only two values need storing (token count, last refill time), and nothing has to run in the background to refill buckets. Instead the refill is computed lazily, when a request arrives: if the bucket had 3 tokens 2 seconds ago and R = 5/s, it now has min(B, 3 + 2 × 5) = 13 tokens (assuming B ≥ 13).
 
 **Con:** two parameters to tune, and a burst can briefly overload a downstream that can't absorb it.
 
@@ -117,7 +117,7 @@ Requests enter a queue that drains at a fixed rate. Overflow is rejected.
 The key determines who gets throttled, and getting it wrong is its own failure:
 
 - **API key / user ID** — the right choice for authenticated traffic. Precise and fair.
-- **IP address** — the only option pre-auth, but blunt: an entire office or mobile carrier NAT shares one IP, so you punish thousands of users together. Use generous limits and combine with other signals.
+- **IP address** — the only option before the user has logged in, but blunt. With NAT (network address translation), many devices behind one router appear to the internet as a single IP — an entire office, or thousands of phones on the same mobile carrier. Limit that IP and you punish all of them together. Use generous limits and combine with other signals.
 - **Endpoint** — expensive endpoints deserve tighter limits (`/search` at 10/min, `/profile` at 1000/min).
 - **Tenant / organization** — for B2B, the account is the unit of fairness.
 - **Global** — a system-wide ceiling as a last line of defense.
@@ -141,11 +141,11 @@ All servers read/write counters in a shared Redis:
 
 **Correct and simple.** It has to happen as one indivisible step — reading the count and then writing it back as two separate commands lets two servers both read "99" and both allow the request. Redis runs one command at a time per shard, so a single increment is safe on its own; anything involving more than one command goes into a small script (Lua) that Redis runs start to finish without interruption.
 
-**Costs:** ~0.5 ms added to every request, and Redis becomes a dependency on your hot path. **Decide the failure mode explicitly:** if Redis is down, do you *fail open* (allow everything — availability over protection) or *fail closed* (reject — protection over availability)? For abuse prevention, fail open is usually right; for cost control against an expensive downstream, fail closed. Being asked "what if Redis is down?" and having a considered answer is a real differentiator.
+**Costs:** ~0.5 ms added to every request, and Redis becomes something every single request depends on — if it's slow, every request is slow. **Decide the failure mode explicitly:** if Redis is down, do you *fail open* (allow everything — availability over protection) or *fail closed* (reject — protection over availability)? For abuse prevention, fail open is usually right; for cost control against an expensive downstream, fail closed. Being asked "what if Redis is down?" and having a considered answer is a real differentiator.
 
 ### Local counters with async sync
 
-Each server keeps a local counter and periodically reconciles with a central store, adjusting its local allowance.
+Each server keeps a local counter and periodically reconciles with a central store, adjusting its local allowance. For example, every second each of 10 servers reports its counts. If the central total shows a user has used 900 of their 1,000 for this minute, each server lets that user through roughly 10 more times until the next sync.
 
 Fast (no synchronous network call) and resilient, at the cost of accuracy — brief overshoot is possible between syncs. Right when your limits are approximate ("about 1000/min") and latency is precious.
 
@@ -170,7 +170,7 @@ Client-side self-limiting is a courtesy, never a control — it helps well-behav
 
 - **Return the right headers.** `Retry-After` lets clients back off intelligently instead of hammering.
 - **Add jitter to `Retry-After`**, or every throttled client retries in the same instant — the [thundering herd](caching.html) again.
-- **Don't count rejected requests toward the limit**, or a client that trips the limit can never recover within the window.
+- **Don't count rejected requests toward the limit.** Otherwise a client that trips the limit and keeps retrying adds to its own count with every rejected attempt, so it stays over the limit and can never recover within the window.
 - **Separate read and write limits.** Writes are usually more expensive and more abusable.
 - **Warn before enforcing.** Log-only mode first, so you discover that your "obviously safe" limit would have broken a major customer.
 - **Allow-list internal traffic** — health checks and internal service calls shouldn't consume user quota.
@@ -187,7 +187,7 @@ For a full end-to-end design of a rate limiting service — including capacity m
 :::
 
 :::paper Algorithms and fairness
-The token bucket and leaky bucket come from ATM network traffic shaping; the classic reference is Turner's 1986 work on the leaky bucket. Stripe's engineering post on rate limiters and Cloudflare's on sliding-window counters are the best practical write-ups.
+The token bucket and leaky bucket come from traffic shaping in ATM networks (Asynchronous Transfer Mode, a 1980s–90s telecom networking technology — not cash machines); the classic reference is Turner's 1986 work on the leaky bucket. Stripe's engineering post on rate limiters and Cloudflare's on sliding-window counters are the best practical write-ups.
 
 For fairness across tenants, the weighted fair queueing literature (Demers, Keshav & Shenker, SIGCOMM 1989) transfers directly.
 :::

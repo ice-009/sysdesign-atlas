@@ -65,7 +65,7 @@ Simple to state and it needs hard bounds on every axis, because an agent that mi
 
 **Validate every argument server-side, always.** The model produces plausible-looking output, not valid output. It will hallucinate parameter names, invent enum values, and exceed limits. Treat tool arguments exactly as you'd treat a request body from an untrusted client — schema validation, range checks, permission checks.
 
-**Design tools to be narrow.** `execute_sql(query)` is dangerous and hard for the model to use correctly. `get_orders_for_customer(customer_id, status)` is safe, unambiguous, and easier for the model to call right. Narrow tools also fail more informatively, which shortens the loop.
+**Design tools to be narrow.** `execute_sql(query)` is dangerous and hard for the model to use correctly. `get_orders_for_customer(customer_id, status)` is safe, unambiguous, and easier for the model to call right. Narrow tools also fail more informatively — "no customer with ID 123" tells the model exactly what to fix, where a raw SQL syntax error leaves it guessing — so the agent recovers in fewer iterations.
 
 Increasingly, tools reach agents through the **Model Context Protocol (MCP)** — an open standard, introduced in late 2024, in which a tool server describes its tools with exactly these kinds of schemas and agents call them over JSON-RPC. It makes tools reusable across agents, but it doesn't change the rules above: an MCP server is one more untrusted boundary, in both directions, so arguments are still validated and results are still treated as data. [Agent protocols](../07-ai-systems/agent-protocols.html) covers MCP and agent-to-agent A2A in depth.
 
@@ -94,11 +94,11 @@ There is no reliable way to make a model distinguish instructions from data. So 
 
 1. **Least privilege.** The agent can only do what this user could do manually.
 2. **Human confirmation for irreversible actions.** Sending, deleting, paying, publishing.
-3. **Tainted data stays tainted.** Content fetched from untrusted sources must not be able to trigger privileged tools.
-4. **Allow-list egress.** An agent that can make arbitrary network calls can exfiltrate anything it can read.
+3. **Tainted data stays tainted.** Mark anything fetched from an untrusted source (a web page, an inbound email) as tainted, and keep that mark as the run continues. Once tainted content is in play, privileged tools like "send email" or "delete record" require the user's confirmation.
+4. **Allow-list egress.** Only let the agent make outbound network calls to an approved list of destinations. An agent that can call any URL can exfiltrate (smuggle out) anything it can read, for example by putting the data into a request to the attacker's server.
 5. **Audit everything**, so misuse is at least detectable after the fact.
 
-Saying *"prompt injection has no robust prompt-level defence, so I'd contain the blast radius architecturally"* is one of the strongest things you can say in an AI systems interview. The naive answer — "I'd add an instruction telling it to ignore injected commands" — is a red flag.
+Saying *"prompt injection has no robust prompt-level defence, so I'd contain the blast radius architecturally"* — that is, limit how much damage a successful injection can do — is one of the strongest things you can say in an AI systems interview. The naive answer — "I'd add an instruction telling it to ignore injected commands" — is a red flag.
 :::
 
 ## Phase 4 — Sandboxing code execution
@@ -115,9 +115,11 @@ If the agent runs code, you're executing untrusted input from a model that can b
      · DESTROYED after the run — never reused
 ```
 
+The second-to-last line means: strip the Linux privileges the code doesn't need, run it as an ordinary user rather than root, and use a seccomp profile to block system calls it has no reason to make. Each one removes a route for code to escape the container.
+
 **Never reuse a sandbox across users.** State left behind is a cross-tenant data leak. If startup latency matters, keep a pool of *pre-warmed but unused* sandboxes rather than recycling dirty ones.
 
-For stronger isolation than containers give you, microVMs (Firecracker-style) provide a hypervisor boundary at close to container startup times. Worth naming as the option when the workload is genuinely hostile.
+For stronger isolation than containers give you, use microVMs (Firecracker-style). Containers share the host's operating-system kernel, so a kernel bug can let code break out. A microVM runs its own kernel on a hypervisor, a much smaller and harder wall to get through, yet still starts in close to container times. Worth naming as the option when the workload is genuinely hostile.
 
 ## Phase 5 — Durable execution
 
@@ -133,7 +135,7 @@ Agent runs take minutes, accumulate state as they go, and cause real effects in 
 
 **Tool calls must be idempotent** or protected by idempotency keys, for exactly the reason in [Idempotency](../distributed/idempotency.html): retries are inevitable and duplicate side effects are the failure mode that actually hurts.
 
-This is the [job scheduler](../case-studies/job-scheduler.html) pattern — claims with leases, a reaper for workers that die mid-run, and resumable state. An agent platform is a workflow engine that happens to be driven by a model.
+This is the [job scheduler](../case-studies/job-scheduler.html) pattern. A worker *claims* a run with a lease — a lock that expires unless the worker keeps renewing it. A *reaper* process finds runs whose lease has expired (the worker died) and hands them to a new worker, which resumes from the last saved step. An agent platform is a workflow engine that happens to be driven by a model.
 
 ## Phase 6 — Parallelism and cost
 
@@ -157,7 +159,7 @@ This is the [job scheduler](../case-studies/job-scheduler.html) pattern — clai
      · use a smaller model for routine tool selection
 ```
 
-A single runaway agent can generate an enormous bill quietly. Per-run spend caps and per-user daily caps aren't a nice-to-have — they're the equivalent of a circuit breaker.
+A single runaway agent can generate an enormous bill quietly. Per-run spend caps and per-user daily caps aren't a nice-to-have — like an electrical circuit breaker, they automatically cut a run off before the damage grows.
 
 ## Phase 7 — Observability
 

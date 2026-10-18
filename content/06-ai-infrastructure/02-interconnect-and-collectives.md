@@ -34,7 +34,13 @@ A **node** here is one physical server holding 8 GPUs. The names below are just 
    and infrequent communication on a slow one.
 ```
 
-That's the whole design principle, and it explains the standard configuration you'll see everywhere: **tensor parallelism inside a node** (needs to communicate every layer, so it must sit on NVLink), **pipeline and data parallelism across nodes** (communicate at stage boundaries or once per step, so InfiniBand suffices).
+That's the whole design principle, and it explains the standard configuration you'll see everywhere. There are three main ways to split training across GPUs (each gets its own lesson later), and they talk at very different rates:
+
+- **Tensor parallelism** splits each layer's weight matrices across GPUs, so the GPUs must swap partial results inside *every* layer. That is constant chatter, so it goes **inside a node**, on NVLink.
+- **Pipeline parallelism** gives each GPU a different block of layers, so data only crosses between GPUs at the boundary between blocks.
+- **Data parallelism** gives every GPU a full copy of the model and different training examples, so GPUs only sync once per step, to average their gradients.
+
+Those last two talk far less often, so they go **across nodes**, where InfiniBand is fast enough.
 
 ## The collectives
 
@@ -51,11 +57,14 @@ A **collective** is an operation that all the GPUs perform together — not one 
                    → half of an all-reduce
 
    ALL-GATHER      every GPU ends with [A][B][C][D] concatenated
-                   → the other half; used by ZeRO/FSDP to
-                     reassemble sharded weights
+                   → the other half; used by ZeRO/FSDP (which
+                     split the weights across GPUs) to
+                     reassemble the full weights when needed
 
    ALL-TO-ALL      GPU_i sends a different piece to every GPU
-                   → MoE expert routing; the most demanding
+                   → MoE (mixture-of-experts) routing: each
+                     token is sent to the GPU holding the
+                     expert it needs; the most demanding
 
    BROADCAST       one GPU's data goes to all
                    → distributing initial weights
@@ -90,8 +99,10 @@ The obvious way — everyone sends their numbers to one designated GPU, which ad
      over NVLink at 900 GB/s:   2 × 14 / 900   ≈  31 ms
      over InfiniBand at 50 GB/s: 2 × 14 / 50   ≈  560 ms
 
-   If a training step's compute is 200 ms, the first is
-   hideable and the second dominates the step.
+   If a training step's compute is 200 ms, the first can
+   run in the background during compute and costs almost
+   nothing (see "overlapping" below); the second takes
+   longer than the compute itself and dominates the step.
 ```
 :::
 
@@ -100,7 +111,7 @@ Ring all-reduce moves ~2S bytes per GPU **regardless of how many GPUs you have**
 
 The catch is the **latency term**: `2(N−1)` sequential hops. At 1,000 GPUs with 5 µs per hop, that's 10 ms of pure latency before any bytes move. This is why large clusters use **tree** or **hierarchical** algorithms — reduce within each node over NVLink first, then a much smaller ring across nodes — turning `O(N)` hops into `O(log N)` or `O(nodes)`.
 
-NCCL picks among ring, tree, and hybrid algorithms automatically based on message size and topology. When someone says "we tuned NCCL", this is usually what they tuned.
+NCCL (NVIDIA's library that actually runs these collectives) picks among ring, tree, and hybrid algorithms automatically based on message size and topology. When someone says "we tuned NCCL", this is usually what they tuned.
 :::
 
 ## The physical fabrics
@@ -117,9 +128,9 @@ Two properties of the node-to-node fabric matter as much as raw bandwidth:
 
 **RDMA** lets one node's network card write directly into another node's GPU memory, with no CPU involvement and no copy through host memory. GPUDirect RDMA is what makes multi-node training viable — without it, every gradient crosses PCIe to the CPU, over the network, and back across PCIe.
 
-**Lossless delivery.** InfiniBand provides credit-based flow control, so packets are never dropped due to congestion. Collectives are extremely sensitive to loss: a single retransmission stalls every participant, because all-reduce cannot complete until the slowest member arrives. RoCE needs Priority Flow Control configured correctly to approximate this, and misconfigured PFC is one of the classic causes of a cluster that trains at half its expected speed.
+**Lossless delivery.** InfiniBand uses credit-based flow control: a sender only transmits when the receiver has told it there is buffer space waiting, so packets are never dropped due to congestion. Collectives are extremely sensitive to loss. A single dropped packet has to be resent, and every other GPU in the collective sits waiting for it, because all-reduce cannot complete until the slowest member arrives. RoCE runs over ordinary Ethernet, which normally drops packets when busy. To approximate lossless behaviour it relies on Priority Flow Control (PFC), where a congested switch tells the sender to pause. Misconfigured PFC is one of the classic causes of a cluster that trains at half its expected speed.
 
-Ethernet has been closing the gap. Meta built two 24,000-GPU clusters for Llama 3 — one on InfiniBand, one on RoCE — and reported comparable training performance once the RoCE fabric was tuned. The Ultra Ethernet Consortium published its 1.0 specification in 2025: a transport designed for AI traffic, with multipath packet spraying and congestion control that tolerate loss better than classic RoCE. Expect Ethernet-based fabrics to be the common choice for new clusters, with InfiniBand where its maturity is worth the price.
+Ethernet has been closing the gap. Meta built two 24,000-GPU clusters for Llama 3 — one on InfiniBand, one on RoCE — and reported comparable training performance once the RoCE fabric was tuned. The Ultra Ethernet Consortium published its 1.0 specification in 2025: a transport designed for AI traffic. It uses multipath packet spraying (spreading one flow's packets across many network paths at once, so no single link becomes a hotspot) and congestion control that tolerates loss better than classic RoCE. Expect Ethernet-based fabrics to be the common choice for new clusters, with InfiniBand where its maturity is worth the price.
 
 ## Topology
 
@@ -132,8 +143,10 @@ Ethernet has been closing the gap. Meta built two 24,000-GPU clusters for Llama 
          │       │    │      │
        nodes   nodes nodes  nodes
 
-   Full bisection bandwidth: any node can talk to any other
-   at line rate. Expensive — switch cost grows superlinearly.
+   Full bisection bandwidth: split the cluster into any two
+   halves, and every node in one half can talk to a node in
+   the other at full link speed simultaneously. Expensive —
+   switch cost grows faster than the number of nodes.
 
    RAIL-OPTIMISED (what large AI clusters actually build)
 
@@ -142,11 +155,13 @@ Ethernet has been closing the gap. Meta built two 24,000-GPU clusters for Llama 
      ...
      GPU 7 of every node → switch 7
 
-   Rationale: in tensor+data parallelism, GPU_i on node A
-   mostly talks to GPU_i on node B (same rank in the
-   data-parallel group). Give those a dedicated rail
-   and you get most of the benefit of full bisection
-   at a fraction of the switch cost.
+   Rationale: with tensor parallelism inside each node,
+   GPU 3 on every node holds the same slice of the model.
+   So for data parallelism, GPU 3 on node A only needs to
+   average gradients with GPU 3 on node B, C, D... — not
+   with every GPU. Give each GPU position its own switch
+   (a "rail") and you get most of the benefit of full
+   bisection at a fraction of the switch cost.
 ```
 
 The rail-optimised design is a good example of infrastructure shaped by the *specific* communication pattern of the workload. It's cheaper because it's less general.
@@ -156,7 +171,7 @@ Two jobs, identical code, identical GPU count. One gets eight GPUs on one node; 
 
 The second job can be several times slower, and nothing in the code or the logs says why.
 
-This is why GPU schedulers must be **topology-aware** and why gang scheduling with placement constraints is mandatory rather than nice-to-have. "Give me 8 GPUs" is an incomplete request; "give me 8 GPUs on one node, or on nodes sharing a leaf switch" is the real requirement. See [GPU cluster scheduling](gpu-cluster-scheduling.html).
+This is why GPU schedulers must be **topology-aware** (they know which GPUs share a server or a switch), and why gang scheduling — starting all of a job's GPUs together or none at all — with placement constraints is mandatory rather than nice-to-have. "Give me 8 GPUs" is an incomplete request; "give me 8 GPUs on one node, or on nodes sharing a leaf switch" is the real requirement. See [GPU cluster scheduling](gpu-cluster-scheduling.html).
 :::
 
 ## Overlapping communication with compute
@@ -192,7 +207,7 @@ When communication exceeds compute, no amount of overlap saves you — you're ne
 
 **Silent link degradation.** A cable or optic that has partially failed still passes traffic, at reduced bandwidth or with retransmissions. Nothing errors; the job just gets slower. Detection requires actively monitoring per-link bandwidth against expectation, not waiting for errors.
 
-**NCCL hangs.** If one rank crashes mid-collective, the others block forever waiting for it. Without a timeout, a 1,000-GPU job sits idle burning money until someone notices. Always set `NCCL_TIMEOUT` and alarm on it.
+**NCCL hangs.** Each GPU's process in a job is called a **rank** (rank 0, rank 1, ...). If one rank crashes mid-collective, the others block forever waiting for it. Without a timeout, a 1,000-GPU job sits idle burning money until someone notices. Always set `NCCL_TIMEOUT` and alarm on it.
 
 :::goat The diagnostic that isolates it
 When a distributed job is slower than expected, the ordered checklist:
@@ -202,7 +217,7 @@ When a distributed job is slower than expected, the ordered checklist:
 3. **Profile per-rank step time.** A wide distribution means stragglers; a uniform slow time means bandwidth.
 4. **Compare compute time to communication time.** If communication dominates, changing hyperparameters won't help — you need a different parallelism split.
 
-This sequence isolates the layer quickly, and it's the difference between "the cluster is slow" and "rank 47's NIC is negotiating at half rate."
+This sequence isolates the layer quickly, and it's the difference between "the cluster is slow" and "rank 47's NIC (network card) is negotiating at half rate."
 :::
 
 ## Exercise
@@ -242,7 +257,7 @@ Q: Why do RDMA and lossless delivery matter?
 A: GPUDirect RDMA lets a NIC write straight into a remote GPU's memory with no CPU copy; a dropped packet stalls every participant in a collective, so misconfigured RoCE flow control silently halves throughput.
 
 Q: What is a rail-optimised network?
-A: GPU i of every node connects to switch i, because data-parallel peers share a rank — most of full bisection's benefit at a fraction of the switch cost.
+A: GPU i of every node connects to switch i, because GPU i on each node holds the same model slice and mostly talks to the other GPU i's — most of full bisection's benefit at a fraction of the switch cost.
 
 Q: How is communication overlapped with compute?
 A: Start all-reducing a layer's gradients as soon as its backward pass finishes, in ~25 MB buckets. If communication exceeds compute, change the parallelism strategy.

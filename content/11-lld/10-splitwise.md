@@ -32,9 +32,9 @@ Assume: groups and one-off expenses, four split types, one currency, plus a "sim
 **Qualities that shape the design**
 - **Money is exact.** The split amounts must add up to the total, to the last paisa.
 - Adding a new split type must not mean editing existing code.
-- Balances are quick to read; the expense history is append-only so it can be audited.
+- Balances are quick to read. The expense history is *append-only* — entries are added, never changed or deleted — so anyone can audit exactly how a balance came to be.
 
-**Out of scope:** login, notifications, real payment rails, currency conversion.
+**Out of scope:** login, notifications, actually moving money between bank accounts, currency conversion.
 
 ## 2 · Classes (5–12)
 
@@ -68,7 +68,7 @@ record Money(long minor, Currency currency) implements Comparable<Money> {
 }
 ```
 
-**A `Split` stores an amount, not a percentage.** Percentages are what the *user typed*; the stored split is the money it worked out to. Otherwise every screen recalculates it and the rounding drifts between them.
+**A `Split` stores an amount, not a percentage.** Percentages are what the *user typed*; the stored split is the money it worked out to. If you stored the percentage instead, every screen would recalculate the amount — and if one screen rounds 33.333% of ₹100 to ₹33.33 while another rounds it to ₹33.34, two screens show different answers for the same debt.
 
 ## 3 · Splitting, and the leftover paisa (12–20)
 
@@ -99,7 +99,7 @@ class EqualSplit implements SplitStrategy {
 :::goat The rounding answer that wins this question
 ₹100 between three people is ₹33.33 each — which adds up to ₹99.99. Someone has to absorb the last paisa.
 
-**Say this out loud:** *"I hand the remainder out deterministically — the first k people pay one extra paisa, where k is the remainder. That guarantees the parts add up to the total exactly, and it's repeatable rather than depending on floating-point rounding. In a real product I'd rotate who absorbs it, or give it to whoever paid."*
+**Say this out loud:** *"I hand the remainder out deterministically — by a fixed rule, so the same input always gives the same result. The first k people pay one extra paisa, where k is the remainder. That guarantees the parts add up to the total exactly, and it's repeatable rather than depending on floating-point rounding. In a real product I'd rotate who absorbs it, or give it to whoever paid."*
 
 Most candidates never notice the leftover exists. Noticing it, and having a rule, is the single highest-value sentence in this problem.
 :::
@@ -138,7 +138,7 @@ The real question: work balances out on demand from the expense list, or keep a 
 
 **The answer to give:** *"Both. The expense list is the truth, and the balance sheet is a summary kept up to date as expenses arrive. I'd also expose a `recompute()` that rebuilds balances from the expenses, so any drift is detectable and fixable."*
 
-Then the representation, and the trick that halves it:
+Then how to store it — with a trick that halves the number of entries, because each pair of people has only one debt, in one direction:
 
 ```java
 class BalanceSheet {
@@ -221,7 +221,7 @@ List<Settlement> simplify(Map<UserId, Money> netBalances) {
 }
 ```
 
-Cost: O(n log n). Be precise about what it guarantees. **Greedy gives at most n−1 payments and is not guaranteed to be the true minimum** — finding that is NP-hard, because you'd have to find every subgroup whose debts cancel out internally. Saying "greedy is a good heuristic, the optimal version is NP-hard" is worth far more than inventing a proof.
+Cost: O(n log n). Be precise about what it guarantees. **Greedy gives at most n−1 payments and is not guaranteed to be the true minimum.** Finding the true minimum is *NP-hard* — there's no known algorithm that stays fast as the group grows — because you'd have to check every subgroup of people to see whose debts cancel out among themselves. For 30 people that's over a billion subgroups. Saying "greedy is a good heuristic, the optimal version is NP-hard" is worth far more than inventing a proof.
 
 :::warn Simplifying has a human cost, not just an algorithmic one
 Simplified debts create payments between people who never shared an expense — "why do I owe Dave? I've never met Dave." Real Splitwise makes this opt-in per group for exactly that reason.
@@ -235,7 +235,7 @@ Naming a product consequence of an algorithmic choice takes one sentence and rea
 > "`Money` already carries its currency and refuses to add two different ones — that's the guardrail. I'd store each expense in the currency it happened in, plus the exchange rate at the time, and convert only for display. Balances stay per-currency; combining them needs an explicit conversion the user can see, never a silent one."
 
 **"Edit or delete an expense."**
-> "The history is append-only: an edit becomes a reversing entry plus a new expense, not a change in place. Balances move by the difference. That keeps 'who changed what' answerable."
+> "The history is append-only: an edit becomes a reversing entry (one that exactly cancels the old expense) plus a new expense, not a change in place. Balances move by the difference. That keeps 'who changed what' answerable."
 
 **"Two people add expenses to the same group at once."**
 > "The shared changing data is the balance sheet. Per-pair updates through `ConcurrentHashMap.compute` are atomic, so individual debts are safe. If I need a consistent snapshot of a whole group for the simplify view, I'd take a read lock or compute it from the expense list at a point in time — with the expenses as the truth, a slightly stale snapshot is never *wrong*, just slightly old."

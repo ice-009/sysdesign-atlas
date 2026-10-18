@@ -27,7 +27,7 @@ A client sends a payment request and the connection times out. Did the charge ha
    Possibility 4: still processing slowly      → retry = DOUBLE CHARGE
 ```
 
-**The client cannot distinguish these.** Ever. This is not an implementation gap — it's the two generals problem, and it's provably unsolvable.
+**The client cannot distinguish these.** Ever. This is not an implementation gap — it's the *two generals problem*, and it's provably unsolvable. Two parties talking over a channel that can lose messages can never be certain the other side got the last message: every confirmation could itself be lost, so you'd need a confirmation of the confirmation, forever.
 
 So you have exactly two options: never retry (and lose operations), or retry and make duplicates harmless. Since losing payments is worse than the alternative, essentially every real system retries — and therefore **every real system must handle duplicates.**
 
@@ -51,9 +51,11 @@ HTTP semantics reflect this: `GET`, `PUT`, `DELETE`, and `HEAD` are defined as i
 
 ## Delivery semantics, precisely
 
-**At-most-once** — ack before processing. Messages may be lost, never duplicated. Only acceptable for disposable data (sampled metrics, presence pings).
+The difference comes down to when the consumer *acks* — tells the queue "I've got this message, don't send it again".
 
-**At-least-once** — ack after processing. Nothing is lost; duplicates **will** occur. The practical default.
+**At-most-once** — ack before processing. If the consumer crashes after acking but before finishing, the queue thinks the message is done and never resends it. Messages may be lost, never duplicated. Only acceptable for disposable data (sampled metrics, presence pings).
+
+**At-least-once** — ack after processing. If the consumer crashes after doing the work but before acking, the queue resends the message and it gets processed again. Nothing is lost; duplicates **will** occur. The practical default.
 
 **Exactly-once** — the phrase to be careful with.
 
@@ -62,7 +64,7 @@ Exactly-once *delivery* is impossible over an unreliable network. The sender tha
 
 What is achievable is **exactly-once processing** — or more precisely, *effectively-once*: at-least-once delivery combined with idempotent consumers, so duplicate deliveries produce no additional effect.
 
-Kafka's "exactly-once semantics" is real but narrow: it achieves atomic read-process-write **within Kafka** using transactions over offsets and output topics. The moment your consumer writes to an external database or calls a payment API, that guarantee ends and you're back to needing idempotency.
+Kafka's "exactly-once semantics" is real but narrow. It covers a consumer that reads from one Kafka topic and writes results to another Kafka topic: writing the output and recording "I've read up to here" (the offset) happen in a single Kafka transaction, so they both happen or neither does. The moment your consumer writes to an external database or calls a payment API, that guarantee ends and you're back to needing idempotency.
 
 The correct interview answer: *"I'd use at-least-once delivery and make the consumer idempotent. Exactly-once delivery isn't achievable across system boundaries; exactly-once effect is, and that's what the requirement actually means."*
 :::
@@ -90,10 +92,10 @@ The client generates a unique key per logical operation and sends it with every 
 
 **Critical details that separate a working implementation from a broken one:**
 
-- **The uniqueness check and the work must be in one transaction** — or the key insert must commit *first*, so two concurrent retries can't both pass the check. A `SELECT` then `INSERT` races.
+- **The uniqueness check and the work must be in one transaction** — or the key insert must commit *first*, so two concurrent retries can't both pass the check. A `SELECT` then `INSERT` races: both retries run the `SELECT` at the same moment, both see "no key yet", and both go on to charge the card.
 - **Store the response**, not just the key. A retry must return the *same* result (same order ID, same charge ID), not a fresh 200 with no body.
 - **Handle in-flight duplicates.** If the first request is still processing, the second must not proceed. Returning 409 and letting the client retry is the simplest correct behaviour.
-- **Scope the key** to the account and endpoint, so keys can't collide or leak across tenants.
+- **Scope the key** to the account and endpoint, so keys can't collide or leak across tenants (customers). Otherwise, if two customers happen to send the same key, the second would get the first customer's stored response.
 - **Expire keys** after ~24 hours. Retries don't arrive a week later, and the table would grow forever.
 
 ### 2. Natural idempotency
@@ -126,7 +128,7 @@ The consumer-side equivalent for message queues: keep a table of the message IDs
 
 Putting the dedupe insert **in the same transaction as the work** is what makes it correct. If they're separate, a crash between them either loses the work or loses the dedupe record.
 
-Bound the table with a TTL, and use a [Bloom filter](../02-building-blocks/bloom-filters.html) in front if the volume is very high (a definite "not seen" avoids a database round trip).
+Bound the table with a TTL (delete IDs older than, say, a day), so it doesn't grow forever. If the volume is very high, put a [Bloom filter](../02-building-blocks/bloom-filters.html) in front. A Bloom filter can say "definitely never seen" or "maybe seen". Most messages are new, so most checks get a definite "never seen" from memory and skip the database lookup entirely.
 
 ### 4. State machines
 
@@ -159,9 +161,9 @@ The pattern: **record the intent transactionally, perform the effect once, recor
 
 Push idempotency onto the external service where possible — good payment and email providers accept idempotency keys precisely for this. Where they don't, accept a small duplicate risk and design for detection rather than prevention (a duplicate email is recoverable; a duplicate charge needs reconciliation and refund).
 
-**Ordering plus retries.** A retried message may arrive after later messages, so a retry can apply stale data. Fix with version checks (reject writes carrying an older version) or last-write-wins on a monotonic sequence number — see [Clocks](clocks.html).
+**Ordering plus retries.** A retried message may arrive after later messages, so a retry can apply stale data. Example: "set address = Leeds" fails and is retried, but "set address = York" (sent later) lands first — then the retry overwrites York with the older Leeds. Fix with version checks (reject writes carrying an older version), or give every write a sequence number that only ever increases and keep whichever write has the highest number — see [Clocks](clocks.html).
 
-**Partial failure across systems.** The database write succeeded, publishing the event failed. Retrying re-does the database write. This is what the [outbox pattern](../04-data/cdc-outbox.html) exists to solve: make the event part of the same transaction, so there's nothing to coordinate.
+**Partial failure across systems.** The database write succeeded, but publishing the event to the queue failed. Retrying the whole operation re-does the database write; not retrying means the event is never sent. This is what the [outbox pattern](../04-data/cdc-outbox.html) exists to solve: make the event part of the same transaction, so there's nothing to coordinate.
 
 ## The short answer
 
@@ -193,7 +195,7 @@ Q: What makes an operation idempotent? Give an example of each kind.
 A: Doing it twice has the same effect as once. Assignment is idempotent ("set status to shipped", upsert, add to a set); changes relative to current state aren't ("subtract 50", append, send an email).
 
 Q: What does Kafka's "exactly-once semantics" actually cover?
-A: Atomic read-process-write within Kafka, using transactions over offsets and output topics. Once a consumer writes to an external database or API, you're back to needing idempotency.
+A: Reading from one Kafka topic and writing to another, where the output and the consumer's read position are committed in one Kafka transaction. Once a consumer writes to an external database or API, you're back to needing idempotency.
 
 Q: Describe a correct idempotency-key implementation.
 A: The client sends a unique key with every attempt. The server inserts the key under a unique constraint as the atomic gate, does the work, stores the response against the key, and returns that stored response on any retry. Scope keys per account and expire them after about a day.

@@ -33,7 +33,7 @@ So this design is fine for **efficiency** — stopping duplicate work that would
 
 ## Why locks aren't safe
 
-The failure is not exotic. It's a garbage collection pause.
+The failure is not exotic. It's a garbage collection (GC) pause — in languages like Java or Go, the runtime periodically freezes your whole program while it reclaims unused memory. Usually that takes milliseconds; occasionally, on a big heap, it takes many seconds.
 
 ```diagram
    t=0    Client A acquires lock, TTL 30s
@@ -72,7 +72,12 @@ Every time the lock is handed out, it comes with a number one higher than last t
 
 Now safety doesn't depend on timing at all. A stale holder is *structurally* unable to do damage, regardless of how long it was paused.
 
-The catch, and it's why fencing is rare in practice: **the storage system must support it.** If you're writing to S3 or a database that doesn't check tokens, you can't fence. Workarounds: use a conditional write (compare-and-set on a version column — most databases support this), or use the token as part of a uniqueness constraint. When neither is possible, accept that you have an efficiency lock and design so duplicates are harmless.
+The catch, and it's why fencing is rare in practice: **the storage system must support it.** If you're writing to S3 or a database that doesn't check tokens, you can't fence. Workarounds:
+
+- **A conditional write.** Store the last token in a column and make the write conditional: `UPDATE ... SET data = ?, token = 34 WHERE id = ? AND token < 34`. A stale holder's update matches zero rows. Most databases support this.
+- **A uniqueness constraint that includes the token**, so a second write for the same token fails.
+
+When neither is possible, accept that you have an efficiency lock and design so duplicates are harmless.
 
 Note this is the same mechanism used to prevent [split brain during failover](replication.html) — the concept generalizes to "make stale actors detectable rather than trying to prevent them."
 
@@ -94,19 +99,23 @@ Fast (sub-millisecond) and simple. But Redis replication is **asynchronous**, so
 
 ### Redlock
 
-An algorithm that acquires the lock on a majority of N independent Redis instances. It's more robust against single-node failure, and it remains controversial: it depends on bounded clock drift and bounded pauses, which distributed systems don't guarantee. It raises the bar without changing the category — still not safe for correctness without fencing.
+An algorithm that acquires the lock on a majority of N independent Redis instances. It's more robust against single-node failure, and it remains controversial. Its safety assumes that clocks on different machines don't drift apart by much, and that a client is never paused for long — and distributed systems guarantee neither. So it makes failures rarer than a single Redis does, but it's still an efficiency lock: not safe for correctness without fencing.
 
 ### ZooKeeper / etcd
 
 Locks built on **consensus** ([Raft/ZAB](../03-distributed/consensus.html)), which makes the lock state itself linearizable and durable.
 
-The standard pattern uses ephemeral sequential nodes: each client creates a node, the lowest sequence number holds the lock, and each client watches only its immediate predecessor (watching *all* nodes causes a herd on every release). The node is **ephemeral** — tied to the client's session, so it vanishes automatically when the session dies, giving you failure detection without a TTL guess.
+The standard pattern uses *ephemeral sequential nodes* (a node is ZooKeeper's word for a stored key):
 
-Stronger and slower (consensus round trips, typically ~10 ms). etcd's revision numbers give you fencing tokens directly, which is the real reason to prefer it.
+- **Sequential:** each client wanting the lock creates a node, and ZooKeeper stamps it with an ever-increasing number — `lock-0001`, `lock-0002`, … The client with the lowest number holds the lock; the rest form a queue.
+- **Watch only your predecessor:** each waiting client asks to be notified when the node just ahead of it disappears. If every client watched the lock holder instead, each release would wake *all* waiters at once to fight over it (a *thundering herd*), when only one can win.
+- **Ephemeral:** the node is tied to the client's session, so it vanishes automatically when the client dies or loses its connection. That releases the lock without you having to guess a TTL.
+
+Stronger and slower (consensus round trips, typically ~10 ms). The real reason to prefer etcd: every write gets a global **revision number** that only ever increases, so the revision at which you acquired the lock *is* a fencing token, ready to use.
 
 ### Database locks
 
-Postgres advisory locks, or a `SELECT ... FOR UPDATE` row lock. If your data is already in one database, this is often the correct answer — the lock and the data share a transaction, so the whole category of "my lease expired between checking and writing" disappears.
+Postgres advisory locks (named locks that the database holds for you, not attached to any row — `pg_advisory_lock(42)`), or a `SELECT ... FOR UPDATE` row lock. If your data is already in one database, this is often the correct answer. The lock and the data share a transaction: the lock is held until the transaction commits, and if your connection dies, the transaction rolls back and none of your writes happen. So the whole category of "my lease expired between checking and writing" disappears.
 
 Underrated. When someone proposes ZooKeeper for coordinating work whose state lives in Postgres anyway, "we can just use a row lock in the same transaction" is usually the simpler and *safer* answer.
 
@@ -118,7 +127,7 @@ Good lease design:
 
 - **Renew well before expiry** (at ~1/3 of the TTL) so a transient blip doesn't lose ownership.
 - **Stop work immediately when renewal fails.** The holder should self-fence: if you couldn't renew, assume you no longer own it and abort, rather than finishing and writing.
-- **Pick the TTL as a real tradeoff.** Short TTL → fast recovery after a crash, more renewal traffic, more spurious loss under load. Long TTL → less churn, but a crashed holder blocks the resource for the full duration.
+- **Pick the TTL as a real tradeoff.** Short TTL → fast recovery after a crash, but more renewal traffic, and a healthy holder that's merely slow under load is more likely to miss a renewal and lose the lock for no good reason. Long TTL → fewer renewals, but a crashed holder blocks the resource for the full duration.
 
 Leases underpin [leader election](../03-distributed/leader-election.html): the leader holds a lease and renews it; failing to renew means stepping down.
 
@@ -137,9 +146,9 @@ WHERE id = 42 AND version = 7;      -- 0 rows updated → retry
 
 No lock, no lease, no timing assumption — and it's naturally fenced. Excellent under low contention, degrades under high contention (retry storms).
 
-**3. Partition ownership.** Assign each key to exactly one worker by [consistent hashing](consistent-hashing.html). Mutual exclusion becomes a routing property rather than a runtime negotiation. This is how Kafka consumer groups avoid needing locks at all — a partition has one consumer by assignment.
+**3. Partition ownership.** Assign each key to exactly one worker by [consistent hashing](consistent-hashing.html). Job 42 always goes to worker 3, so no other worker ever sees it — there's nothing to compete over and nothing to lock. Exclusivity comes from *where work is sent*, not from workers asking a lock service at runtime. This is how Kafka consumer groups avoid needing locks at all — each partition is assigned to exactly one consumer in the group.
 
-**4. Use a single-threaded serialization point.** Route all operations on an entity through one queue partition or one actor. Ordering is guaranteed by construction.
+**4. Use a single-threaded serialization point.** Route all operations on an entity through one queue partition, or one *actor* (an object that processes its incoming messages strictly one at a time). Operations on that entity then happen one after another by design, so two can never overlap.
 
 **5. Push it into the database.** A unique constraint prevents duplicate bookings more reliably than any lock: let the second insert fail.
 

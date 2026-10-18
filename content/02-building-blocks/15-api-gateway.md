@@ -33,13 +33,21 @@ An API gateway is a single entry point in front of many backend services. It exi
 - **[Rate limiting](rate-limiting.html)** — reject abusive traffic before it costs you anything.
 - **Routing** — send each path or hostname to the right service, and split traffic by weight for gradual rollouts.
 - **Protocol translation** — public REST/JSON outside, gRPC inside.
-- **Response aggregation** — one client call fanning out to several services.
+- **Response aggregation** — the client makes one call; the gateway calls several services behind it and stitches their answers into one response. A product page might need `catalog`, `pricing` and `reviews` — one round trip from the phone instead of three.
 - **Observability** — consistent request IDs, latency, and status codes across everything.
 
-**What does *not* belong here:** business logic. The gateway is the most-shared and highest-risk component you own; every rule you put in it is a change that can break every service at once. The failure mode has a name — the "smart pipe" — and the symptom is that shipping a feature requires a gateway deploy.
+**What does *not* belong here:** business logic — rules like "orders over £500 need a fraud check". The gateway is the most-shared and highest-risk component you own; every rule you put in it is a change that can break every service at once. The failure mode has a name — the "smart pipe", meaning the plumbing between services has started making product decisions. The symptom is that shipping a feature requires a gateway deploy: if the orders team can't release without changing the gateway, logic that belongs to orders has leaked into it.
 
 :::trap The gateway as a single point of failure
-Everything routes through it, so it must be highly available (multiple instances, health checks, autoscaled) *and* it must not amplify failures. Keep timeouts short, give each backend its own circuit breaker, and make sure one slow backend can't tie up every thread in the gateway — that's a **bulkhead**, named after a ship's compartments: separate connection pools per downstream, so one flooding doesn't sink the vessel. See [failure modes](../01-fundamentals/failure-modes.html). When asked "what if the gateway fails?", "it's replicated behind an anycast/L4 tier and it isolates each backend with its own pool and breaker" is the complete answer.
+Everything routes through it, so it must be highly available (multiple instances, health checks, autoscaled) *and* it must not amplify failures — one broken service must not become *every* service looking broken.
+
+Here's how that happens: if the `reviews` service starts taking 30 seconds to respond, gateway threads waiting on it pile up until there are none left, and now requests for `users` and `orders` can't get through either. The defences:
+
+- **Short timeouts**, so a thread gives up on a slow backend quickly.
+- **A circuit breaker per backend** — after enough failures, stop calling that backend for a while and fail fast instead.
+- **A bulkhead** — named after a ship's watertight compartments. Give each backend its own separate connection pool, so `reviews` can use up its own pool but never touch the pools for `users` or `orders`. One compartment flooding doesn't sink the vessel.
+
+See [failure modes](../01-fundamentals/failure-modes.html). When asked "what if the gateway fails?", the complete answer is: "there are many gateway instances behind a simple network-level (L4 or anycast) load-balancing tier, so losing one doesn't matter, and each instance isolates every backend with its own pool and breaker."
 :::
 
 ## REST vs gRPC vs GraphQL
@@ -60,7 +68,7 @@ You write down the shape of your messages once, in a schema file, and a tool gen
 
 **Strengths:** compact binary payloads (often 3–10× smaller than JSON), a strict schema with generated types in every language, HTTP/2 multiplexing (many concurrent requests on one connection), native bidirectional streaming, and low latency.
 
-**Weaknesses:** not human-readable, awkward from browsers (needs grpc-web and a proxy), harder to cache in standard HTTP infrastructure, and it requires the [L7 load balancing](load-balancing.html) discussion — a single multiplexed connection defeats L4 balancers.
+**Weaknesses:** not human-readable, awkward from browsers (needs grpc-web and a proxy), harder to cache in standard HTTP infrastructure, and it requires the [L7 load balancing](load-balancing.html) discussion. An L4 balancer picks a backend once per *connection*, but gRPC sends all its requests down one long-lived connection — so every request from that client lands on the same backend. You need an L7 balancer that spreads individual requests.
 
 **Use for:** **internal service-to-service communication.** This is the standard modern choice inside a datacenter, and saying "REST at the edge, gRPC internally" is a clean, defensible architecture statement.
 
@@ -68,12 +76,12 @@ You write down the shape of your messages once, in a schema file, and a tool gen
 
 One endpoint; the client specifies exactly the shape it wants.
 
-**Strengths:** eliminates over- and under-fetching, so a mobile client on a slow network fetches one precisely-shaped payload instead of five round trips. Clients evolve without backend changes. Strong typing and introspection.
+**Strengths:** eliminates over- and under-fetching, so a mobile client on a slow network fetches one precisely-shaped payload instead of five round trips. When a screen needs one more field, the client just asks for it — no new backend endpoint needed. Strong typing, and *introspection*: clients can ask the server for its schema, which powers autocomplete and generated types.
 
 **Weaknesses, all real:**
 - **Caching is hard.** Every query is a POST to the same URL, so HTTP caching doesn't apply. You need application-level caching keyed by query shape.
-- **The N+1 problem.** A nested query naively issues one database call per parent item; you need batching (DataLoader-style) to make it viable. This is not optional — it's the defining operational hazard.
-- **Unbounded query cost.** A client can request a deeply nested query that's expensive to serve. You need depth limits, complexity scoring, and persisted queries.
+- **The N+1 problem.** A query for 50 posts with each post's author naively runs 1 query for the posts, then 1 query per post for its author — 51 database calls. You need batching (DataLoader-style: collect all 50 author IDs, then fetch them in one query) to make it viable. This is not optional — it's the defining operational hazard.
+- **Unbounded query cost.** A client can request a deeply nested query (friends of friends of friends…) that's expensive to serve. You need depth limits, complexity scoring, and *persisted queries* — only allowing queries that were registered ahead of time.
 
 **Use for:** mobile and rich web clients with diverse data needs, and aggregation across many backend services.
 
@@ -106,9 +114,9 @@ Each BFF is owned by the team that owns its client, and it can aggregate, trim p
 
 ## Service-to-service communication
 
-**Synchronous (request/response).** Simple, immediately consistent, easy to debug — and it couples availability. Every synchronous dependency multiplies into your availability calculation (see [Availability](../01-fundamentals/availability-slas.html)). Use when the caller genuinely needs the result to respond.
+**Synchronous (request/response).** Simple, immediately consistent, easy to debug — and it couples availability: if the service you call is down, you're down too. Every synchronous dependency multiplies into your availability calculation. A service that's 99.9% up and synchronously calls three others that are each 99.9% up is only about 99.6% up (see [Availability](../01-fundamentals/availability-slas.html)). Use when the caller genuinely needs the result to respond.
 
-**Asynchronous (events).** The caller publishes and moves on. Services are decoupled in both time and availability — the consumer can be down without breaking the producer. Costs eventual consistency and harder debugging. Use for side effects, notifications, and fanout. See [Message Queues](message-queues.html).
+**Asynchronous (events).** The caller publishes a message and moves on. The two services no longer need to be running at the same moment: the consumer can be down for an hour, and the producer keeps working while messages wait in the queue. Costs eventual consistency and harder debugging. Use for side effects, notifications, and fanout. See [Message Queues](message-queues.html).
 
 **The practical rule:** synchronous for queries the user is waiting on, asynchronous for everything triggered *by* an action but not required to complete it. Placing an order: synchronously reserve inventory and charge the card; asynchronously send the email, update analytics, notify the warehouse, and recompute recommendations.
 
@@ -117,7 +125,7 @@ Each BFF is owned by the team that owns its client, and it can aggregate, trim p
 Every remote call should have all four. Naming them unprompted is a strong signal:
 
 1. **Timeout**, with [deadline propagation](../01-fundamentals/failure-modes.html) down the chain.
-2. **Retry** with exponential backoff **and jitter**, at exactly one layer, with a budget.
+2. **Retry** with exponential backoff **and jitter** (a random extra delay, so thousands of clients don't all retry at the same instant). Retry at exactly one layer — if the gateway, the service and the client all retry 3 times, one failure becomes 27 calls. And cap retries with a budget (say, at most 10% extra traffic).
 3. **Circuit breaker** so a failing dependency stops consuming your resources.
 4. **Idempotency key** for anything that mutates state — because retries mean duplicates.
 
@@ -136,7 +144,9 @@ Rather than every service implementing retries, mTLS, circuit breaking, and trac
                  (policy, certs, config)
 ```
 
-**Gains:** consistent behavior across polyglot services, mTLS everywhere without code changes, fine-grained traffic control (canaries, fault injection, retries) configured centrally, and uniform observability.
+The **control plane** is the central component that tells every proxy what to do — routing rules, retry policies, and the certificates for **mTLS** (mutual TLS, where both sides of a call prove their identity, not just the server).
+
+**Gains:** consistent behaviour across services written in different languages (*polyglot*), mTLS everywhere without code changes, fine-grained traffic control configured centrally (send 1% of traffic to a new version as a *canary*, deliberately inject failures to test resilience, set retries), and uniform observability.
 
 **Costs:** a proxy hop on every call (~1 ms), significant memory per pod, and a genuinely complex control plane to operate. For a handful of services this is a bad trade — libraries are simpler. It pays off at dozens-to-hundreds of services, especially across multiple languages.
 
@@ -145,7 +155,7 @@ The mature interview position: "A mesh solves real problems, but it's a large op
 ## API design details that get noticed
 
 - **Versioning** — `/v1/` in the path is blunt and clear; header-based versioning is cleaner and harder to debug. Whichever you pick, have a deprecation policy.
-- **Pagination** — use **cursors**, not offsets. `OFFSET 10000` forces the database to scan and discard 10,000 rows, and results shift under concurrent inserts. A cursor (`after=<opaque_token>`) is O(1) and stable.
+- **Pagination** — use **cursors**, not offsets. `OFFSET 10000` forces the database to scan and discard 10,000 rows, and results shift under concurrent inserts (a new row at the top pushes everything down, so the user sees one item twice). A cursor (`after=<opaque_token>`) encodes where the last page ended — say, "after created_at = 10:42, id = 9876" — so the database jumps straight there using an index. The cost doesn't grow with page number, and inserts don't shift the pages.
 - **Idempotency keys** on all mutating endpoints — the client generates a UUID, the server stores the result and returns the same response on retry.
 - **Consistent errors** — a machine-readable code plus a human message, and *never* leak internals in messages.
 - **Field filtering / partial responses** — cheap way to get much of GraphQL's benefit in REST.

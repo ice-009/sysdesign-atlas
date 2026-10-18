@@ -25,7 +25,7 @@ The guarantees a consensus protocol provides:
 
 **FLP impossibility** (named after Fischer, Lynch and Paterson, who proved it in 1985) says you cannot have all three at once — not "nobody has managed it yet", but *provably never*, in a network where messages can be arbitrarily delayed and even one machine might crash. The reason is that you can never distinguish a dead machine from a very slow one, so any algorithm must either risk waiting forever or risk deciding wrongly.
 
-Real protocols get around it by assuming the network is *eventually* well-behaved for long enough to finish a decision. They promise **safety always** — two nodes never disagree — and **liveness eventually** — progress happens once the network cooperates. Stating that trade is a strong signal.
+Real protocols get around it by assuming the network is *eventually* well-behaved for long enough to finish a decision. They promise **safety always** — two nodes never disagree — and **liveness eventually** — progress happens once the network cooperates. In an interview, saying this out loud ("safe always, live eventually") shows you understand what consensus can and can't promise.
 
 ## Why it matters
 
@@ -86,13 +86,13 @@ Each node is a **follower**, a **candidate**, or the **leader**. Time is divided
            client gets response
 ```
 
-Only the leader accepts writes. An entry is **committed** once a majority has it — at that point it is durable even if the leader dies immediately, because any future leader must have it (majority overlap).
+Only the leader accepts writes. An entry is **committed** once a majority has it — at that point it is durable even if the leader dies immediately. Here's why: to become the next leader, a node needs votes from a majority. Any two majorities of the same cluster share at least one node (with 5 nodes, two groups of 3 must overlap). That shared node has the entry and refuses to vote for a candidate without it — so any future leader must have it.
 
-The **Log Matching Property** keeps logs consistent: each `AppendEntries` includes the index and term of the *preceding* entry. A follower rejects the request if it doesn't match, and the leader walks backwards until it finds the point of agreement, then overwrites the follower's divergent tail. Logs converge to the leader's, always.
+The **Log Matching Property** keeps logs consistent. Each `AppendEntries` message says "here is entry 8, and the entry before it was entry 7 from term 3". A follower whose entry 7 doesn't match rejects the request. The leader then retries one step further back (entry 6, then 5, …) until it finds the last entry both logs agree on. Everything the follower has after that point is wrong, so the leader overwrites it with its own entries. The result: follower logs always end up identical to the leader's.
 
 ### Safety
 
-The critical rule: **a leader only commits entries from its own term directly.** Entries from previous terms become committed indirectly, when a current-term entry above them commits. Without this restriction, a specific sequence of failures can cause a committed entry to be overwritten — a subtle bug that Raft's authors identified explicitly. You don't need to reproduce the derivation from memory, but knowing the rule exists is what stops you assuming safety you don't have.
+The critical rule: **a leader only commits entries from its own term directly.** Suppose a new leader finds an old entry from a previous leader that reached a majority but was never marked committed. It may not declare that entry committed just by counting copies. Entries from previous terms become committed indirectly, when a current-term entry above them commits. Without this restriction, a specific sequence of failures can cause a committed entry to be overwritten — a subtle bug that Raft's authors identified explicitly. You don't need to reproduce the derivation from memory, but knowing the rule exists is what stops you assuming safety you don't have.
 
 ## Paxos
 
@@ -101,11 +101,15 @@ The original, and notoriously harder to follow. Two phases:
 1. **Prepare(n)** — a proposer picks a proposal number `n` and asks acceptors to promise not to accept anything numbered lower. Acceptors reply with the highest-numbered value they've already accepted.
 2. **Accept(n, v)** — the proposer sends the value. If it learned of any previously accepted value in phase 1, **it must propose that value instead of its own** — this is the rule that guarantees agreement.
 
-Basic Paxos decides **one** value. **Multi-Paxos** amortizes it: elect a stable leader, skip phase 1 for subsequent entries, and you get a replicated log — converging on essentially the same shape as Raft.
+Basic Paxos decides **one** value. Running both phases for every log entry would be slow, so **Multi-Paxos** spreads the cost: elect a stable leader, run phase 1 once, then skip it for every following entry. You get a replicated log — essentially the same shape as Raft.
 
-**Raft vs Paxos in one line:** they solve the same problem with the same quorum math. Raft prescribes a complete, understandable system (strong leader, log-first design); Paxos describes a more general algorithm that every implementer must complete differently. That's why new systems pick Raft.
+**Raft vs Paxos in one line:** they solve the same problem with the same quorum math. Raft is a complete recipe — one strong leader, everything built around the log — that you can implement as written. Paxos is a more general algorithm that leaves gaps (leader choice, log management, membership changes) every implementer fills differently. That's why new systems pick Raft.
 
-**Variants worth naming:** *Fast Paxos* (fewer round trips, larger quorums), *EPaxos* (leaderless, commits commutative commands out of order, better for geo-distribution), *Flexible Paxos* (the observation that the two phases' quorums need only *intersect*, not both be majorities).
+**Variants worth naming:**
+
+- *Fast Paxos* — fewer round trips per decision, at the price of needing larger quorums.
+- *EPaxos* — no single leader. Commands that don't affect each other (say, writes to different keys, which give the same result in either order) can commit in any order, so a client can use its nearest replica. Good for clusters spread across regions.
+- *Flexible Paxos* — the observation that the phase-1 quorum and phase-2 quorum only need to *overlap* each other; they don't both have to be majorities.
 
 ## Quorums and cluster size
 
@@ -120,17 +124,19 @@ Consensus needs a majority: `⌊N/2⌋ + 1`.
 
 **Note 3 and 4 tolerate the same number of failures.** Even-sized clusters give you nothing extra — they just add a node that must be maintained and coordinated with. This is why you always see 3, 5, or 7.
 
-**More nodes ≠ better.** Every write needs a majority ack, so latency is bounded by the *median* node's response. Larger clusters mean more messages and slower commits. **5 is the standard choice** — tolerates two failures (so you can lose one node and still survive another during maintenance) without excessive coordination cost.
+**More nodes ≠ better.** Every write needs a majority ack, so the leader waits for the *median* node. In a 5-node cluster, a write finishes when the 3rd-fastest node replies — the two slowest don't matter, but the middle one does. Larger clusters mean more messages and slower commits. **5 is the standard choice** — tolerates two failures (so you can lose one node and still survive another during maintenance) without excessive coordination cost.
 
 ## The costs
 
-- **Write latency** — at least one round trip to a majority. In-region, a few ms. Cross-region, 100 ms+, irreducibly. This is the [PACELC](../01-fundamentals/cap-pacelc.html) "else latency" cost made concrete.
-- **Throughput is bounded by the leader.** All writes funnel through one node. You scale by **sharding into many independent Raft groups** — one per partition — which is exactly what Spanner, CockroachDB, and TiKV do.
-- **Minority unavailability.** A partitioned minority cannot serve writes, or linearizable reads, at all. Consensus systems are firmly CP.
-- **Read cost.** A linearizable read technically requires confirming you're still leader. Optimizations: **leader leases** (time-bounded assurance, so reads are local and fast — depends on bounded clock drift) and **ReadIndex** (confirm the commit index with a quorum heartbeat, cheaper than a full log entry).
+- **Write latency** — at least one round trip to a majority. In-region, a few ms. Cross-region, 100 ms+, irreducibly. This is the [PACELC](../01-fundamentals/cap-pacelc.html) "else latency" cost made concrete: even when nothing is failing, strong consistency costs you latency.
+- **Throughput is bounded by the leader.** Every write must pass through one node, so the cluster can't handle more writes than that one machine can. You scale by **sharding into many independent Raft groups** — one per partition — which is exactly what Spanner, CockroachDB, and TiKV do.
+- **Minority unavailability.** A partitioned minority cannot serve writes, or linearizable reads, at all. Consensus systems are firmly CP: during a partition they choose consistency and refuse requests rather than risk wrong answers.
+- **Read cost.** A leader that has been cut off may not know a new leader exists, so it could serve stale data. A linearizable (always up-to-date) read therefore technically requires confirming you're still leader first. Two optimizations:
+  - **Leader leases** — followers promise not to elect anyone else for a fixed time (say, 10 s). Within that window the leader can answer reads locally and fast. This depends on clocks on different machines not drifting too far apart.
+  - **ReadIndex** — before answering, the leader sends one heartbeat round to a majority to confirm it's still in charge. Cheaper than writing a full log entry for each read.
 
 :::interview Don't implement it
-"I'd use etcd or ZooKeeper rather than implementing Raft. The algorithm is well specified, but the implementations that matter get their correctness from years of production exposure, fuzzing, and Jepsen testing — membership changes, log compaction, and snapshot transfer are where the subtle bugs live, not in the paper's pseudocode. I'd only build on top of it."
+"I'd use etcd or ZooKeeper rather than implementing Raft. The algorithm is well specified, but the implementations that matter get their correctness from years of production exposure, fuzzing, and Jepsen testing (deliberately breaking the network and checking for wrong answers) — membership changes, log compaction, and snapshot transfer are where the subtle bugs live, not in the paper's pseudocode. I'd only build on top of it."
 
 Knowing when *not* to build something is the harder judgment. Then show you understand what you're buying: leader election, a linearizable KV store, and watches.
 :::
@@ -141,7 +147,7 @@ Knowing when *not* to build something is the harder judgment. Then show you unde
 
 **Don't use it for** bulk data. It's a coordination tool, not a storage engine. Routing every user write through a single Raft group is a common design error — you've reduced your write throughput to one machine's and added round trips.
 
-**The standard architecture** puts consensus in the control plane and keeps it out of the data plane:
+**The standard architecture** puts consensus in the control plane and keeps it out of the data plane. The *control plane* is the part of the system that makes decisions about the system (which node owns which shard, who's in the cluster). The *data plane* is the part that serves actual user requests.
 
 ```diagram
    ┌──────────── control plane ────────────┐

@@ -41,9 +41,9 @@ Two terms for that split, used throughout this page. **CPU-bound** work is limit
     "title": "I/O-bound",
     "items": [
       "Waiting on DB, cache, network, disk",
-      "Ceiling = memory and file descriptors",
+      "Ceiling = memory and the OS limit on open connections",
       "Thousands of concurrent operations are fine",
-      "Scale by not blocking a thread per wait"
+      "Scale by not tying up a thread for each wait"
     ]
   }
 }
@@ -57,18 +57,18 @@ A thread is not free, and the costs are worth knowing precisely because they set
 
 | Cost | Typical value | Notes |
 |---|---|---|
-| Stack (virtual) | 1–8 MB reserved | Address space, not committed memory |
+| Stack (virtual) | 1–8 MB reserved | Reserved address range; RAM is only used as it's touched |
 | Stack (resident) | 8–64 KB typical | What you actually pay in RAM |
 | Kernel task struct | ~2–10 KB | Scheduler bookkeeping |
 | Creation | 10–100 µs | Why you use a pool |
 | Voluntary context switch | 1–3 µs | Blocking on I/O |
-| Involuntary switch (preemption) | 1–3 µs direct | Plus cache pollution |
+| Involuntary switch (preemption: the OS takes the core away) | 1–3 µs direct | Plus cache pollution |
 | **Cache pollution after a switch** | **10–100 µs** | **The real cost, and the one people forget** |
 
 :::goat The context switch cost that isn't in the manual
 The direct cost of a context switch — save registers, swap page tables, restore — is a couple of microseconds. That number is quoted everywhere and it is misleadingly small.
 
-The real cost is that the incoming thread finds L1 and L2 full of the *outgoing* thread's data. It then runs at DRAM speed instead of cache speed until it has warmed the cache back up, which can take tens of microseconds of degraded execution. On a machine with many more runnable threads than cores, every thread runs permanently cache-cold.
+The real cost is that the incoming thread finds L1 and L2 full of the *outgoing* thread's data. It then runs at DRAM speed instead of cache speed until it has warmed the cache back up, which can take tens of microseconds of degraded execution. On a machine with many more runnable threads than cores, it gets worse: each thread is swapped out again before it has finished warming the cache, so every thread runs *cache-cold* — at DRAM speed — all the time.
 
 This is why **more threads than cores makes CPU-bound work slower**, and why thread-per-request breaks down long before you run out of memory.
 :::
@@ -121,12 +121,12 @@ The mechanism underneath every async runtime is the same: ask the operating syst
      → works for disk I/O too, which epoll never did well
 ```
 
-**The `select` → `epoll` transition is the whole reason the C10K problem was solvable.** Once the kernel stopped scanning every descriptor on every call, idle connections became nearly free — and "100,000 open connections" turned from absurd into routine.
+**The `select` → `epoll` transition is the whole reason the C10K problem was solvable.** (C10K — "10,000 concurrent connections" — was the famous late-1990s challenge of holding that many open connections on one server.) Once the kernel stopped scanning every descriptor on every call, idle connections became nearly free — and "100,000 open connections" turned from absurd into routine.
 
 :::trap "Async is faster than threads"
 Async is not faster per operation. It is *cheaper per waiting operation*.
 
-For CPU-bound work, an async runtime is slower than plain threads — you've added a scheduler in userspace for no benefit. For workloads with modest concurrency (a few hundred), thread-per-request is simpler, debugs better, and performs identically.
+For CPU-bound work, an async runtime is slower than plain threads. The runtime is itself a second scheduler, running inside your program on top of the OS's own, and when every task is busy computing it has no waiting to hide — only overhead to add. For workloads with modest concurrency (a few hundred), thread-per-request is simpler, debugs better, and performs identically.
 
 Async wins specifically when you need many thousands of simultaneous waits. Choose it for that reason, not because it's the modern-sounding option.
 :::
@@ -149,8 +149,8 @@ This is why the modern performance techniques all look like *avoiding the kernel
 
 - **Batching** — `writev`/`sendmmsg` send many buffers in one call.
 - **io_uring** — submit and complete through shared memory rings; the syscall becomes optional.
-- **`sendfile` / zero-copy** — move file bytes to a socket without copying through userspace. This is how static file servers and video origins hit line rate.
-- **Kernel bypass** (DPDK, AF_XDP) — used at the extreme end, in load balancers and packet processors.
+- **`sendfile` / zero-copy** — the kernel moves file bytes straight to a socket, without first copying them into your program's memory and back. This is how static file servers and video origins send data as fast as the network card allows (*line rate*).
+- **Kernel bypass** (DPDK, AF_XDP) — the program talks to the network card directly, skipping the OS's networking code. Used at the extreme end, in load balancers and packet processors.
 
 You will rarely reach for the last two. You should recognise them when you see them in a design, and you should know that "we're syscall-bound" is a real and diagnosable condition.
 
@@ -162,21 +162,21 @@ Two words in the table below. **Uncontended** means nobody else wanted it at tha
 
 | Mechanism | Uncontended cost | Behaviour under contention |
 |---|---|---|
-| Atomic increment | ~5–20 ns | Cache line ping-pongs between cores |
+| Atomic increment | ~5–20 ns | Cache line bounces between cores, each waiting its turn |
 | Uncontended mutex | ~15–25 ns | Stays in userspace, cheap |
-| Contended mutex | 1–10 µs | Syscall, thread parked, context switch |
+| Contended mutex | 1–10 µs | Syscall, thread put to sleep, context switch |
 | Read-write lock (read) | ~20 ns | Still writes a shared counter — not free |
 | Channel / queue handoff | ~50–200 ns | Depends on implementation |
 
 :::goat False sharing, the invisible 10× slowdown
-Two threads updating two *different* variables that happen to live in the same 64-byte cache line will contend as fiercely as if they shared one variable. The hardware's coherence protocol works at cache-line granularity and cannot tell that you meant them to be independent.
+Two threads updating two *different* variables that happen to live in the same 64-byte cache line will contend as fiercely as if they shared one variable. Why: each core keeps its own cached copy of the line, and when one core writes to it, the hardware (its *coherence protocol*) invalidates every other core's copy of that whole 64-byte line. It tracks lines, not individual variables, so it cannot tell that you meant the two to be independent. The line bounces back and forth between the cores on every write.
 
 Symptom: a "lock-free" counter array that gets slower as you add cores. Fix: pad each entry to its own cache line, or give each core its own counter and sum them on read.
 
 This is the same instinct behind sharded counters, per-core allocators, and thread-local buffers — **the fastest coordination is no coordination**. It's also the same idea as [sharding](../02-building-blocks/sharding.html), one level down.
 :::
 
-The design principle that follows: **partition the state so threads don't share it.** A per-core, per-shard, or per-connection structure needs no lock at all. When you genuinely must share, prefer short critical sections over clever lock-free algorithms — an uncontended mutex costs 20 ns and is comprehensible; a hand-rolled lock-free structure costs a week and a memory-ordering bug.
+The design principle that follows: **partition the state so threads don't share it.** A per-core, per-shard, or per-connection structure needs no lock at all. When you genuinely must share, prefer short critical sections (the code that runs while a lock is held) over clever lock-free algorithms — an uncontended mutex costs 20 ns and is comprehensible; a hand-rolled lock-free structure costs a week and a memory-ordering bug.
 
 ## Choosing a model
 
@@ -189,12 +189,14 @@ The design principle that follows: **partition the state so threads don't share 
 | Async/await runtime | High-concurrency I/O with multi-core use; Go, Tokio, asyncio | Coloured functions, harder debugging, blocking-call landmines |
 | Virtual/green threads | Thread-per-request ergonomics, async costs; Go, Java 21+ | Still needs care with native blocking calls |
 
-**Virtual threads are the notable recent shift.** Go's goroutines and Java's virtual threads let you write straightforward blocking code while the runtime multiplexes thousands of them onto a few OS threads. You get the mental model of threads with the ceiling of an event loop — which is why "just use goroutines" is usually correct advice, and why Java 21 mattered.
+Two terms from the table. *Coloured functions*: in async/await languages, an `async` function can only be awaited from another `async` function, so the codebase splits into two kinds that don't mix freely. *Blocking-call landmines*: one ordinary blocking call (a sync file read, a sleep) hidden inside async code stalls the whole thread, and every task sharing it.
+
+**Virtual threads are the notable recent shift.** Go's goroutines and Java's virtual threads let you write straightforward blocking code while the runtime runs thousands of them on a few OS threads: when one waits, the runtime parks it and runs another on the same OS thread. You get the mental model of threads with the ceiling of an event loop — which is why "just use goroutines" is usually correct advice, and why Java 21 mattered.
 
 :::trap Pool exhaustion is the outage you'll actually have
 A thread pool of 200 talks to a database whose connection pool is 50. The database gets slow. All 200 threads block on connections; the pool is exhausted; every request — including ones that never touch the database — now queues behind it.
 
-One slow dependency has taken down the whole service. The fix is **bulkheads**: a separate, bounded pool per dependency, so a failure in one cannot consume the capacity of the others. This is [backpressure](../03-distributed/backpressure.html) applied inside a single process.
+One slow dependency has taken down the whole service. The fix is **bulkheads** — named after the sealed compartments in a ship's hull, so one leak can't flood the whole ship. Give each dependency its own separate, bounded pool: say 50 threads for the database and 30 for the payment API. Now a slow database can tie up at most its 50, and requests that don't need it still have threads. This is [backpressure](../03-distributed/backpressure.html) applied inside a single process.
 :::
 
 ## Applying it
@@ -206,7 +208,7 @@ One slow dependency has taken down the whole service. The fix is **bulkheads**: 
 4. You need 200,000 idle WebSocket connections on one host. What's your actual limiting resource — and name three things you'd have to change from defaults?
 :::
 
-Reasoning: (1) The event loop is single-threaded; a 200 ms parse blocks every other connection. Move it to a worker thread or stream the parse. (2) I/O-bound with a saturated downstream — measure connection pool wait time and downstream latency, not CPU. (3) False sharing: 8 counters share one cache line. Pad them. (4) Memory per connection and file descriptors — raise `ulimit -n`, tune `net.core.somaxconn` and socket buffer sizes, and shrink per-connection buffers, since 200,000 × 64 KB buffers is 12.8 GB before any application state.
+Reasoning: (1) The event loop is single-threaded; a 200 ms parse blocks every other connection. Move it to a worker thread or stream the parse. (2) I/O-bound with a saturated downstream — measure connection pool wait time and downstream latency, not CPU. (3) False sharing: 8 counters share one cache line. Pad them. (4) Memory per connection and file descriptors — raise `ulimit -n` (the per-process limit on open fds), tune `net.core.somaxconn` (how many new connections can wait to be accepted) and socket buffer sizes, and shrink per-connection buffers, since 200,000 × 64 KB buffers is 12.8 GB before any application state.
 
 :::paper Sources
 Dan Kegel's *The C10K Problem* (1999) framed the question and is still worth reading as history. Ulrich Drepper's *What Every Programmer Should Know About Memory* covers false sharing and coherence properly.

@@ -34,7 +34,7 @@ GROUP BY 1, 2;
 
 A handful per minute, seconds to minutes, read-only, full history.
 
-These are so different that trying to serve both from one database serves neither well — the classic symptom being an analytics query that locks up the production database and takes checkout down with it. **Separating them is the first thing to say** when a design mixes reporting with transactions.
+These are so different that trying to serve both from one database serves neither well — the classic symptom being an analytics query that reads so much data it hogs the production database's disk and memory, so checkout queries queue behind it and time out. **Separating them is the first thing to say** when a design mixes reporting with transactions.
 
 ## Row vs column storage
 
@@ -61,7 +61,7 @@ Three more advantages compound it:
 
 **Vectorised execution.** When a million values of the same type sit side by side, the CPU can apply one instruction to a batch of them at once instead of looping one at a time — often 10× faster per byte.
 
-**Late materialisation.** Do the filtering against the compressed columns first, and only bother assembling complete rows for the handful that survive.
+**Late materialisation.** Do the filtering against the compressed columns first, and only bother assembling complete rows for the handful that survive. For `SELECT name, email FROM users WHERE city = 'Pune' AND age > 60`, read just the `city` and `age` columns to find the matching row positions — say 2,000 out of 100 million — and only then fetch `name` and `email` for those 2,000.
 
 **The cost:** writing or updating a single row means touching every column file. Columnar stores are therefore append-and-batch oriented — most don't support efficient single-row updates at all, which is exactly why they're unsuitable for OLTP.
 
@@ -71,9 +71,9 @@ Beyond column orientation, analytical stores avoid reading data at all:
 
 **Partitioning.** Split by a column, usually date. A query with `WHERE created_at > '2024-06-01'` skips entire partitions — *partition pruning*.
 
-**Zone maps / min-max indexes.** Each block stores the min and max of each column. A query filtering `total > 10000` skips any block whose max is below that. Cheap, automatic, and extremely effective when data is naturally clustered.
+**Zone maps / min-max indexes.** Each block stores the min and max of each column. A query filtering `total > 10000` skips any block whose max is below that. Cheap, automatic, and extremely effective when data is naturally clustered — when similar values already sit near each other, as timestamps do in a table that's only ever appended to.
 
-**Sort keys / clustering.** Physically ordering data by a frequently-filtered column makes zone maps far more selective. This is often the single highest-impact tuning decision in a warehouse.
+**Sort keys / clustering.** Physically ordering data by a frequently-filtered column makes zone maps far more selective. If rows are stored in random order, every block holds a mix of small and large totals, so every block's min–max range overlaps the filter and nothing can be skipped. Sorted by `total`, each block covers a narrow range, and most blocks can be ruled out. This is often the single highest-impact tuning decision in a warehouse.
 
 **Materialized views / rollups.** Pre-aggregate common queries. Turns a billion-row scan into a thousand-row lookup — and the pre-aggregation is where most of the "real-time analytics" magic lives.
 
@@ -111,12 +111,12 @@ Note the pattern: analytical databases barely use B-tree indexes. Their strategy
 The lake gave cheap storage of anything but no transactions, no schema enforcement, and no efficient updates — the "data swamp" problem. **Table formats** (Iceberg, Delta Lake, Hudi) add a metadata layer over Parquet files in object storage that provides:
 
 - **ACID transactions** over files, so concurrent writers don't corrupt each other.
-- **Schema evolution** with enforcement.
+- **Schema evolution** with enforcement — you can add or rename columns safely, and writes that don't match the table's schema are rejected instead of silently landing as junk.
 - **Time travel** — query the table as of a past version.
-- **Efficient upserts and deletes** (which also makes GDPR deletion tractable in a lake).
-- **Partition evolution** without rewriting history.
+- **Efficient upserts and deletes** (which also makes GDPR deletion — erasing one person's data on request — tractable in a lake).
+- **Partition evolution** — change how the table is partitioned (say from monthly to daily) for new data without rewriting the files already written.
 
-The result is warehouse-like semantics at lake economics, queryable by multiple engines rather than locked into one vendor. Iceberg has become the common denominator.
+The result behaves like a warehouse (transactions, schemas, updates) but costs like a lake (plain files in cheap object storage), and many engines can query it rather than it being locked into one vendor. Iceberg has become the common denominator.
 
 ## Real-time analytics
 
@@ -126,7 +126,7 @@ The **lambda architecture** ran a fast approximate streaming path alongside a sl
 
 The **kappa architecture** uses one streaming path and reprocesses from the retained log when logic changes. Simpler and now more common, enabled by log systems that retain long history.
 
-In practice, real-time OLAP stores (Druid, Pinot, ClickHouse) collapse the distinction: they ingest from a stream, pre-aggregate on write, and serve sub-second aggregate queries directly. For most "real-time dashboard" requirements this is the pragmatic answer.
+In practice, real-time OLAP stores (Druid, Pinot, ClickHouse) collapse the distinction: they ingest from a stream, pre-aggregate on write (update running totals like "clicks per ad per minute" as each event arrives, rather than storing raw events and summing them at query time), and serve sub-second aggregate queries directly. For most "real-time dashboard" requirements this is the pragmatic answer.
 
 :::interview The separation argument
 When a design includes both transactions and reporting, say this early:

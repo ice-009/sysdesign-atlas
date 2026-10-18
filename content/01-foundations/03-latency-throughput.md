@@ -21,7 +21,7 @@ The pipeline analogy: a factory line where each item takes 10 minutes end to end
 
 Interviewers probe this because the fixes are different:
 
-- Latency too high → shorten the critical path. Cache, denormalize, co-locate, remove a network hop, precompute.
+- Latency too high → shorten the *critical path* — the chain of steps a request must wait on, one after another. Cache, denormalize (store data pre-joined so one read gets everything), co-locate (put the caller and the data in the same place), remove a network hop, precompute.
 - Throughput too low → add parallelism. More workers, more shards, more connections, batching.
 
 ## The latency ladder
@@ -49,7 +49,7 @@ The right-hand column is the useful one. It makes visceral why a cross-region ca
 
 **Three derived facts worth having ready:**
 
-1. **Memory is ~1,000× faster than SSD; SSD is ~20× faster than spinning disk.** This is why caching works and why the working set fitting in RAM is the single biggest performance cliff in database operations.
+1. **Memory is ~1,000× faster than SSD; SSD is ~20× faster than spinning disk.** This is why caching works. It's also why the working set (the data actually being read day to day) fitting in RAM is the single biggest performance cliff in database operations: the day it stops fitting, reads that took nanoseconds start taking ~100 µs.
 2. **A same-datacenter round trip (~0.5 ms) costs more than reading 1 MB from memory.** Chatty service-to-service communication is expensive: 20 sequential internal calls ≈ 10 ms of pure network before any work happens.
 3. **The speed of light sets a floor.** New York ↔ London is ~5,600 km; light in fiber does ~200,000 km/s, so ~28 ms one way, ~56 ms round trip *minimum*, physically. Real-world ~70–90 ms after routing. No optimization beats this — only moving the data closer does, which is the entire argument for CDNs and multi-region.
 
@@ -87,18 +87,20 @@ If each backend has a 1% chance of exceeding 100 ms:
 | 50 | 39% |
 | 100 | 63% |
 
-At a fanout of 100, **almost two thirds** of your requests hit a slow backend. Your p50 is now determined by your backends' p99. This is why large fanout architectures obsess over tail latency in a way that seems pathological from the outside.
+At a fanout of 100, **almost two thirds** of your requests hit a slow backend. Think about what that does to your median (p50): more than half of all requests include at least one slow call, so your *typical* request is now as slow as a backend's rare 1-in-100 worst case. Your p50 is determined by your backends' p99. This is why large fanout architectures obsess over tail latency in a way that seems pathological from the outside.
 
 **Mitigations, roughly in order of usefulness:**
 
 - **Hedged requests.** If the first copy hasn't answered by roughly its usual worst case (p95), quietly ask a second copy as well, take whichever replies first, and cancel the other. Costs a few percent extra load, dramatically cuts the tail.
 - **Reduce fanout.** Aggregate, batch, or precompute so one request touches fewer services.
 - **Return partial results.** A feed that renders with 48 of 50 items beats a feed that renders at 900 ms. Requires the product to tolerate it — negotiate this in requirements.
-- **Timeouts with fallbacks.** Every remote call needs a deadline shorter than your own SLA and a defined behavior when it fires.
-- **Tail-aware load balancing.** Route by measured latency / outstanding requests rather than round-robin.
+- **Timeouts with fallbacks.** Every remote call needs a deadline shorter than the response time you've promised your own callers (your *SLA*), and a defined behavior when it fires — a cached value, a default, or a clean error.
+- **Tail-aware load balancing.** Send each request to the server that is currently answering fastest, or has the fewest requests still waiting on it, rather than simply taking turns (round-robin). A server having a slow moment then gets less new work instead of an equal share.
 
 :::goat Interview gold
 Bringing up tail amplification unprompted is one of the highest-value moves available: "Since the feed service fans out to 30 shards, my p99 becomes their p999 in practice. I'd add hedged reads after p95 and design the response to degrade gracefully with partial results." This is the detail you only learn by operating one of these.
+
+What that sentence means: with 30 shard calls per request, a request is slow if *any* of the 30 is slow. So for your request to be slow only 1% of the time, each shard must be slow far less often than 1% — around 1 in 3,000. Your p99 is set by the shards' extreme tail — their p999 and beyond — not by their p99.
 :::
 
 ## Little's Law
@@ -113,10 +115,10 @@ One formula, and it's the only queueing result you need to be able to use live. 
     W = average time in system (sec)
 ```
 
-It's exact and assumption-free for any stable system. Immediate applications:
+It's exact and needs no assumptions about traffic patterns — it holds for any *stable* system, meaning one that over time finishes requests as fast as they arrive. Immediate applications:
 
-- **Sizing a thread pool.** 2,000 QPS with 50 ms average service time → L = 2000 × 0.05 = **100 concurrent requests**. You need ~100 workers (plus headroom); 20 will queue and collapse.
-- **Diagnosing saturation.** If concurrency is pinned at your pool size and latency is climbing while throughput is flat, you're queueing, not computing. Adding CPU won't help — reduce W or raise L.
+- **Sizing a thread pool.** 2,000 QPS with 50 ms average service time → L = 2000 × 0.05 = **100 concurrent requests**. You need ~100 workers (plus headroom). With only 20, the other 80 requests at any moment have nowhere to run, so they pile up in a queue that keeps growing until requests time out.
+- **Diagnosing saturation.** If the number of in-flight requests is stuck at your pool size, and latency is climbing while throughput is flat, requests are spending their time waiting in line, not being worked on. Adding CPU won't help. Either make each request faster (reduce W) or allow more to run at once — a bigger pool (raise the L you can hold).
 - **Connection pools.** Same math. A database pool of 20 with 10 ms queries supports 2,000 QPS *at best*, and only if nothing ever slows down.
 
 :::math Worked example
@@ -138,7 +140,7 @@ Throughput does not rise linearly to a ceiling and plateau. It rises, flattens, 
        linear   knee    overload
 ```
 
-The **knee** is the point where the curve stops rising and starts bending over. Past it, latency grows faster than throughput, queues build, clients give up waiting, their retries add *more* load, and the whole thing falls over — a **congestion collapse**, where the system is maximally busy and usefully idle at the same time. This is why you need [load shedding and backpressure](../03-distributed/backpressure.html): a system that rejects 20% of requests quickly is strictly better than one that accepts 100% and serves none of them in time.
+The **knee** is the point where the curve stops rising and starts bending over. Past it, a chain reaction starts. Latency grows faster than throughput, so queues build. Clients give up waiting and retry, which adds *more* load. Soon the servers spend their time finishing requests whose clients have already given up. This is a **congestion collapse**: the system is completely busy, yet almost none of that work reaches anyone. This is why you need [load shedding and backpressure](../03-distributed/backpressure.html): a system that rejects 20% of requests quickly is strictly better than one that accepts 100% and serves none of them in time.
 
 **Rule of thumb:** target ~60–70% utilization of your bottleneck resource in steady state. The remaining headroom absorbs traffic spikes, failovers, and deploys. Running at 95% "for efficiency" means the first surprise is an outage.
 
@@ -146,10 +148,10 @@ The **knee** is the point where the curve stops rising and starts bending over. 
 
 Four golden signals, and know which is which:
 
-- **Latency** — p50/p99, and *split successful from failed requests*, since fast errors otherwise flatter your numbers.
+- **Latency** — p50/p99, and *split successful from failed requests*. Errors often return instantly, so mixing them in drags the numbers down and makes a broken service look fast.
 - **Traffic** — QPS, concurrent connections.
 - **Errors** — rate and class (4xx vs 5xx tell different stories).
-- **Saturation** — how full the constrained resource is. The leading indicator; the other three are lagging.
+- **Saturation** — how full the constrained resource is. This is the *leading* indicator: it climbs before anything visibly breaks, so it warns you in advance. The other three are *lagging* — by the time latency and errors rise, users already feel it.
 
 :::exercise Compute the fan-out tail
 1. A request fans out to 20 backends and needs all of them. Each has a p99 of 10 ms. What fraction of requests exceed 10 ms? What is your effective p99 in terms of the backend's percentiles?
@@ -161,7 +163,7 @@ Four golden signals, and know which is which:
 :::paper The tail-latency literature
 Jeff Dean and Luiz André Barroso's *The Tail at Scale* (CACM, 2013) is the essential paper: why p99 dominates user experience at fan-out, and the techniques — hedged requests, tied requests, micro-partitioning — that address it.
 
-Gil Tene's talk *How NOT to Measure Latency* is the definitive treatment of coordinated omission and why most published latency numbers are optimistic by an order of magnitude.
+Gil Tene's talk *How NOT to Measure Latency* is the definitive treatment of *coordinated omission* — a load tester that waits for each slow response before sending the next request, and so never records the delay the requests it didn't send would have suffered — and why most published latency numbers are optimistic by an order of magnitude.
 :::
 
 ## Check yourself

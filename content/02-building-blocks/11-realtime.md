@@ -55,9 +55,9 @@ One long-lived HTTP connection over which the server streams events. **Unidirect
    ...connection stays open...
 ```
 
-Underrated. It's plain HTTP (so it works with existing proxies, auth, and compression), has **automatic reconnection with `Last-Event-ID` replay** built into the browser, and is far simpler than WebSockets. If the client only needs to *receive* — notifications, live feeds, progress updates, streaming LLM tokens — SSE is usually the right choice, and saying so instead of reflexively picking WebSockets is a good signal.
+Underrated. It's plain HTTP (so it works with existing proxies, auth, and compression), has **automatic reconnection with `Last-Event-ID` replay** built into the browser — each event can carry an ID, and when the connection drops, the browser reconnects and tells the server the last ID it received, so the server can resend whatever was missed — and is far simpler than WebSockets. If the client only needs to *receive* — notifications, live feeds, progress updates, streaming LLM tokens — SSE is usually the right choice, and saying so instead of reflexively picking WebSockets is a good signal.
 
-Limits: one direction only; older HTTP/1.1 connection limits per domain (largely resolved by HTTP/2).
+Limits: one direction only. And over HTTP/1.1, browsers allow only about six open connections per domain, so a few SSE tabs can use them all up; HTTP/2 largely resolves this by carrying many streams over one connection.
 
 ### WebSockets
 
@@ -72,7 +72,12 @@ The connection starts as an ordinary HTTP request and then asks to be *upgraded*
 
 The right choice when the client sends frequently too: chat, collaborative editing, multiplayer, live trading.
 
-Costs, and these are the interview substance: connections are **stateful**, so your servers are no longer interchangeable; load balancers must support upgrade and long-lived connections; you must implement your own heartbeat, reconnection, and message-replay logic; and scaling means managing millions of open sockets.
+Costs, and these are the interview substance:
+
+- Connections are **stateful**: user B's socket lives on one particular server, so your servers are no longer interchangeable. A message for B must reach *that* server.
+- Load balancers must support the upgrade and keep connections open for hours.
+- You must implement your own heartbeat, reconnection, and message-replay logic — none of it comes built in, unlike SSE.
+- Scaling means managing millions of open sockets.
 
 ### Choosing
 
@@ -90,7 +95,7 @@ That last row matters: on mobile, the OS kills your socket in the background. Re
 
 This is where the design gets interesting.
 
-**Connection capacity.** A tuned server handles ~100K–1M concurrent WebSocket connections, but the binding constraint is usually **memory**, not CPU — each connection needs socket buffers and application state, typically 10–50 KB. At 30 KB, 1M connections ≈ 30 GB of RAM. You'll also raise file descriptor limits and expand the ephemeral port range.
+**Connection capacity.** A tuned server handles ~100K–1M concurrent WebSocket connections, but the binding constraint is usually **memory**, not CPU — each connection needs socket buffers and application state, typically 10–50 KB. At 30 KB, 1M connections ≈ 30 GB of RAM. You'll also raise operating-system limits. Each open connection uses a *file descriptor* (the OS's handle for an open file or socket), and the default cap is often just 1,024 per process. And each outgoing connection — such as from a proxy to your servers — needs a temporary local port, so you widen the *ephemeral port range* the OS picks those from.
 
 :::math Sizing the connection tier
 10M concurrent users, 50 KB per connection → 500 GB of connection state. At 64 GB usable per node that's ~8 nodes minimum; realistically 20+ for headroom and failure tolerance. The math is simple and the fact that you *did* it is the point.
@@ -111,17 +116,17 @@ This is where the design gets interesting.
 Two implementations:
 
 - **Registry + direct forward.** Look up the owning node, send it an RPC. Efficient (one hop, no broadcast), needs a fast, highly-available registry. Best at large scale.
-- **[Pub/sub broadcast](pub-sub.html).** Publish to a channel per user/room; every gateway subscribes to the channels for its connected users. No registry needed and it handles multi-device naturally, but fanout costs grow with node count if subscriptions are coarse.
+- **[Pub/sub broadcast](pub-sub.html).** Publish to a channel per user/room; every gateway subscribes to the channels for its connected users. No registry needed, and it handles multi-device naturally (a user's phone and laptop on different gateways both subscribe to the same channel). But if subscriptions are coarse — say every gateway subscribes to one big shared channel — every message is sent to every gateway, and most of them throw it away. That waste grows with the number of gateways.
 
 Most large systems use pub/sub for rooms and a registry for direct messages.
 
-**Sticky routing.** The load balancer must keep a connection pinned (it's one TCP connection, so this is automatic), but *reconnects* should ideally land somewhere sensible. Use L4 or an L7 balancer with upgrade support; note that consistent hashing on user ID reduces registry churn on reconnect.
+**Sticky routing.** While a WebSocket is open, every message on it naturally goes to the same server — it's one TCP connection, so the balancer has nothing to decide. The question is where a *reconnect* lands. Use L4 or an L7 balancer with upgrade support. If it routes by consistent hashing on user ID, a reconnecting user usually lands back on the same gateway, so the registry entry doesn't need updating.
 
 ## The operational details that matter
 
 **Heartbeats.** TCP can hold a connection open long after the peer is gone ("half-open"). Send ping/pong every 30 s; close after two misses. Without this, your connection count drifts upward with ghosts and your registry lies about where users are.
 
-**Reconnection with backoff and jitter.** When a gateway node restarts, all its connections reconnect simultaneously. Without jittered exponential backoff, that's a self-inflicted DDoS on the remaining nodes — and it repeats, because the surge can knock over the next node. This is the [thundering herd](caching.html) in its most dangerous form, and volunteering it is a strong signal.
+**Reconnection with backoff and jitter.** When a gateway node restarts, all its connections reconnect simultaneously. Without jittered exponential backoff — each client waits a random time before reconnecting, and doubles its wait after each failed attempt — that's a self-inflicted DDoS on the remaining nodes — and it repeats, because the surge can knock over the next node. This is the [thundering herd](caching.html) in its most dangerous form, and volunteering it is a strong signal.
 
 **Message delivery guarantees.** A socket write is not a delivery guarantee — the client may disconnect mid-write. For anything that matters:
 
@@ -133,7 +138,7 @@ Most large systems use pub/sub for rooms and a registry for direct messages.
       server replays everything after it
 ```
 
-Persist-then-push, plus client-driven replay on reconnect, is the pattern. Treat the socket as a *fast path*, never as the system of record.
+Persist-then-push, plus client-driven replay on reconnect, is the pattern. Treat the socket as a *fast path* — a quick way to deliver messages when everything is working — never as the system of record. The database is the record; if a socket write is lost, the replay on reconnect fills the gap.
 
 **Backpressure** — what you do when you're producing faster than the other end can consume. A slow client can't keep up, so the server's queue of unsent messages grows and eats memory. Bound the per-connection queue and decide what happens on overflow — drop intermediate updates (fine for presence or a live counter, where only the latest matters) or disconnect the client and let it re-sync. An unbounded send buffer is a memory leak with a user attached.
 
@@ -143,9 +148,14 @@ Persist-then-push, plus client-driven replay on reconnect, is the pattern. Treat
 
 **Presence** is the "who's online" dot next to someone's name. It looks simple and is a classic scaling trap. The naive design: every client sends a **heartbeat** — a tiny "still here" message — every 5 seconds, and opening a friend list reads the state of every friend.
 
-The cost is quadratic-ish: 10M users heartbeating every 5 s is 2M writes/s, and each presence *change* must notify every friend. For a user with 5,000 friends, one status flip is 5,000 notifications.
+The cost is quadratic-ish — it grows with users *times* friends per user: 10M users heartbeating every 5 s is 2M writes/s, and each presence *change* must notify every friend. For a user with 5,000 friends, one status flip is 5,000 notifications.
 
-Standard mitigations: store presence in Redis with a TTL that the heartbeat refreshes (so expiry is automatic and no "went offline" write is needed); **only push changes**, never steady state; batch and debounce (a user toggling network doesn't need 6 notifications); and consider fetching presence on demand for large friend lists rather than pushing. Many products deliberately reduce precision here — "active recently" instead of exact online status — because the exact version costs far more than it's worth.
+Standard mitigations:
+
+- Store presence in Redis with a TTL that the heartbeat refreshes. When heartbeats stop, the entry expires on its own, so no "went offline" write is needed.
+- **Only push changes**, never steady state.
+- Batch and debounce — wait a few seconds for a status to settle before announcing it. A user whose phone flips between Wi-Fi and mobile data doesn't need to trigger 6 notifications.
+- For large friend lists, fetch presence on demand when the list is opened, rather than pushing every change. Many products deliberately reduce precision here — "active recently" instead of exact online status — because the exact version costs far more than it's worth.
 
 :::exercise Hold a million connections
 1. 1M concurrent WebSocket connections. Estimate memory per connection (socket buffers, TLS state, application state) and total. What is the actual binding resource?

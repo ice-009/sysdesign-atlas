@@ -32,7 +32,7 @@ There are three independent levers, and they multiply:
                            → more effective capacity than HBM
 ```
 
-Lever 1 belongs to the model architecture. This page is levers 2 and 3, which are pure infrastructure and available to you regardless of which model you serve.
+Lever 1 belongs to the model architecture: GQA and MLA are attention designs that store fewer or compressed key/value numbers per token, and a quantized cache stores them at lower precision. This page is levers 2 and 3, which are pure infrastructure and available to you regardless of which model you serve.
 
 ## Prefix caching as a radix tree
 
@@ -63,7 +63,11 @@ A simple cache keyed on the whole prompt only catches exact repeats. A **radix t
       the last few tokens
 ```
 
-Every node holds physical KV blocks with a reference count. Insert a request by walking the tree as far as it matches, prefilling only the divergent suffix. Evict by LRU on leaves, never on a node with live children.
+How the tree is used:
+
+- **Each node owns real KV blocks in GPU memory**, plus a reference count — how many running requests are currently using those blocks.
+- **When a request arrives**, walk down the tree for as long as its tokens match. Everything along that path is already cached. Only the part after the last match — the suffix where this request diverges — needs to be prefilled, and it becomes a new branch.
+- **When memory runs low**, evict least-recently-used *leaves* (the ends of branches). Never evict a node that still has children, because every child's cache depends on the prefix stored above it.
 
 :::derive What prefix caching is worth
 ```
@@ -159,7 +163,7 @@ HBM is fast and small. There is much more memory available one or two tiers away
        over network at 1 GB/s → 328 ms   ✗ recompute wins
 ```
 
-The crossover is a real calculation, not a heuristic, and it depends on your model size and context length. Longer contexts favour transfer (recompute is quadratic-ish in attention); shorter ones favour recompute.
+The crossover is a real calculation, not a heuristic, and it depends on your model size and context length. Longer contexts favour transfer: the bytes to transfer grow in step with length, but recompute cost grows faster than that, because attention compares every token with every earlier token. Shorter contexts favour recompute.
 
 **Tiered prefix caching** is where this pays off best: keep hot prefixes in HBM, warm ones in DRAM, and a long tail on NVMe. A system prompt used by every customer stays in HBM; a specific document a user uploaded yesterday lives on NVMe and is still much cheaper to fetch than to re-prefill.
 
@@ -195,7 +199,7 @@ A cached prefix is only valid for the exact model weights that produced it. On a
 Requirements:
 - Key every cache entry by `(model_version, adapter_id, quantization, tokens)`, not just the tokens.
 - Flush completely on any weight change.
-- Be careful with LoRA: two requests with the same prompt but different adapters have *different* K and V and must not share blocks.
+- Be careful with LoRA (small add-on weight sets, called adapters, that customise a shared base model per customer or task): two requests with the same prompt but different adapters have *different* K and V and must not share blocks.
 
 This is a correctness bug with no visible symptom, which puts it in the worst category. It's worth an assertion in the cache lookup path.
 :::

@@ -117,7 +117,7 @@ Here's the problem in one line. Every connected user is holding an open connecti
 
 **Option B — pub/sub.** Each gateway subscribes to channels for its connected users. Publishing to `user:bob` reaches whichever gateway holds him.
 
-*No registry to maintain*, handles multi-device naturally (multiple gateways subscribe to the same channel). *Costs:* subscription churn on every connect/disconnect, and fanout overhead.
+*No registry to maintain*, handles multi-device naturally (multiple gateways subscribe to the same channel). *Costs:* every time a user connects or disconnects, a gateway has to subscribe or unsubscribe a channel — millions of times an hour across the fleet — and the pub/sub system itself has to copy each message out to every subscriber.
 
 **Recommend the registry for 1:1** (efficient, direct) **and pub/sub for group chats** (natural fanout to a room). Most large systems do exactly this split.
 
@@ -125,7 +125,7 @@ Here's the problem in one line. Every connected user is holding an open connecti
 
 ## 6. Deep dive — delivery guarantees
 
-**The transport gives you nothing.** Design for at-least-once plus deduplication.
+**The transport gives you nothing.** A WebSocket write can succeed on the server and still never reach the phone (it went into a tunnel), and the client can't tell whether an unacknowledged send arrived. So design for **at-least-once** — keep retrying until you get an acknowledgement, accepting that a message may arrive twice — plus **deduplication**, so the second copy is recognized and dropped.
 
 ```diagram
    Client-generated message_id (UUID) sent with every attempt.
@@ -162,9 +162,9 @@ This is why message IDs must be **monotonically ordered per conversation** — y
 - Sharding by `user_id` means a message between Alice and Bob must be written to *both* their shards (duplication + consistency work), or reading a conversation requires querying two shards and merging.
 - Sharding by `conversation_id` keeps the entire conversation on one shard. Loading history is one query.
 
-The cost, which you should name: "all messages for a user across all conversations" becomes scatter-gather. That's a rare query (mainly search), and you'd serve it from a separate index sharded by user, kept in sync via [CDC](../04-data/cdc-outbox.html).
+The cost, which you should name: "all messages for a user across all conversations" becomes scatter-gather — a query to every shard that might hold one of their conversations, merged together. That's a rare query (mainly search), and you'd serve it from a separate index sharded by user, kept in sync via [CDC](../04-data/cdc-outbox.html).
 
-**Hot partition risk:** a very large or very active group chat concentrates on one partition. Mitigate by sub-partitioning on a time bucket: `(conversation_id, month)`.
+**Hot partition risk:** a very large or very active group chat concentrates on one partition. Mitigate by sub-partitioning on a time bucket: make the partition key `(conversation_id, month)`, so each month of that chat becomes its own partition. One busy group's history then spreads across many partitions instead of growing one without limit.
 
 ## 8. Deep dive — group chat
 
@@ -186,20 +186,20 @@ For very large groups, drop per-member delivery receipts: computing "delivered t
 
 ## 9. Operational concerns
 
-**Deploys drop connections.** Restarting a gateway disconnects everyone on it. Drain gradually: stop accepting new connections, then close existing ones **in batches with jitter**. A naive rolling restart of 100 gateways creates a reconnection thundering herd that can knock over the ones still running.
+**Deploys drop connections.** Restarting a gateway disconnects everyone on it. Drain gradually: stop accepting new connections, then close existing ones **in batches with jitter**. A naive rolling restart of 100 gateways creates a reconnection **thundering herd** — every dropped client reconnects at the same instant — and that surge can knock over the gateways still running.
 
-**Reconnect storms.** Jittered exponential backoff on the client is mandatory. Without it, a gateway restart triggers a synchronized reconnect surge that cascades.
+**Reconnect storms.** Jittered exponential backoff on the client is mandatory: after a failed reconnect, wait 1 s, then 2 s, then 4 s, and so on, each plus a random extra amount. Without it, a gateway restart triggers a synchronized reconnect surge; that overloads other gateways, which drop *their* clients, who reconnect all at once too — and the failure spreads.
 
-**Heartbeats.** TCP connections can be half-open for a long time. Ping/pong every 30 s; drop after two misses. Otherwise your registry lies about where users are, and your connection count drifts up with ghosts.
+**Heartbeats.** TCP connections can be half-open for a long time: the phone lost signal or died, but no "goodbye" ever reached the server, so the server still thinks the connection is alive. Ping/pong every 30 s; drop after two misses. Otherwise your registry lies about where users are, and your connection count drifts up with ghosts.
 
-**Backpressure.** A slow client's send buffer grows. Bound it; on overflow, disconnect and let the client re-sync from history rather than consuming unbounded memory.
+**Backpressure** (handling a receiver that can't keep up). A slow client — say on a weak mobile connection — reads messages slower than they arrive, so the gateway's queue of unsent data for it keeps growing. Put a size limit on that queue; on overflow, disconnect and let the client re-sync from history rather than consuming unbounded memory.
 
 ## 10. End-to-end encryption
 
 If required, it constrains the design significantly — and saying *how* is a strong signal:
 
 - The server stores and routes **ciphertext only**. It cannot search messages, generate previews, or do server-side spam filtering.
-- Key exchange (Diffie-Hellman style with prekeys) allows asynchronous session setup while the recipient is offline.
+- Key exchange (Diffie-Hellman style with prekeys) allows asynchronous session setup while the recipient is offline. **Prekeys** are public keys each device uploads to the server in advance, so a sender can start an encrypted conversation without the recipient being online to take part.
 - **Group encryption** typically uses a sender key distributed to members, so a message is encrypted once rather than per-recipient.
 - **The newer standard for groups is MLS** (Messaging Layer Security, IETF RFC 9420, 2023). It arranges members' keys in a tree, so adding or removing someone costs work proportional to log(group size) rather than the whole group — which is what makes encrypted groups of thousands practical. Signal's PQXDH (2023) and Apple's PQ3 (2024) also added post-quantum key agreement, so traffic recorded today can't be decrypted by a future quantum computer.
 - **Multi-device** requires per-device sessions — each device is a separate cryptographic identity.
@@ -208,7 +208,7 @@ If required, it constrains the design significantly — and saying *how* is a st
 ## 11. Follow-ups
 
 - *"How do you order messages in a group?"* — server-assigned Snowflake IDs give a total order per conversation. Client timestamps can't be trusted ([clock skew](../03-distributed/clocks.html)), and users notice mis-ordered replies.
-- *"Presence at scale?"* — heartbeat with Redis TTL so offline expires automatically; push only *changes*, never steady state; debounce flapping. See [Real-Time Delivery](../02-building-blocks/realtime.html).
+- *"Presence at scale?"* — heartbeat with Redis TTL so offline expires automatically; push only *changes*, never steady state; debounce flapping (a user on a shaky connection going online/offline/online every few seconds — wait for the status to settle before telling their contacts). See [Real-Time Delivery](../02-building-blocks/realtime.html).
 - *"Typing indicators?"* — pure ephemeral pub/sub, never persisted, dropped freely under load. A good example of data whose correct durability is *zero*.
 - *"Message search?"* — a separate index sharded by user, populated via CDC. Impossible with E2E encryption unless done on-device.
 

@@ -19,7 +19,7 @@ A curriculum for understanding how large systems actually work — from the phys
 
 It is built to be **learned**, not skimmed. Everything is open; there is no locked tier and no account required to read. None of this is secret — it lives in papers, engineering blogs, and conference talks. What's scarce is a coherent path through it, which is what this is trying to be.
 
-Interview-specific advice exists, but it's confined to an [appendix](../10-appendix/what-interviewers-score.html) at the end. That placement is deliberate. Studying for an interview and understanding a subject are different activities, and organising the second around the first produces people who can recite "use consistent hashing for the cache tier" without being able to say what happens when a node joins.
+Interview-specific advice exists, but it's confined to an [appendix](../10-appendix/what-interviewers-score.html) at the end. That placement is deliberate. Studying for an interview and understanding a subject are different activities, and organising the second around the first produces people who can recite "use consistent hashing for the cache tier" without being able to say what happens when a new cache server is added and the keys have to be spread across it.
 
 ## The four groups
 
@@ -43,7 +43,14 @@ Interview-specific advice exists, but it's confined to an [appendix](../10-appen
 | **Applied Design** | Case Studies, Guided Builds, Low-Level Design, HLD Bridge | Complete designs — presented finished, or constructed phase by phase — plus the class-level half of design, and the topics that span both altitudes |
 | **Appendix** | Interviews | The framework, rubrics, mock transcript, question bank |
 
-**The AI group is not a bolt-on.** Its central claim is that inference serving is a queueing problem, KV cache management is a caching problem, distributed training is a coordination problem, and vector search is an indexing problem. If you have done the Core group properly, most of the AI material arrives as "oh — it's that idea again, with different constants." If you skip Core and start there, it will feel like a pile of unrelated jargon.
+**The AI group is not a bolt-on.** Its central claim is that the hard AI problems are familiar problems in new clothes:
+
+- Answering requests from a model (*inference serving*) is a queueing problem.
+- Managing the memory a model keeps per conversation (the *KV cache*) is a caching problem.
+- Training one model across thousands of GPUs is a coordination problem.
+- Finding the stored text most similar to a question (*vector search*) is an indexing problem.
+
+You don't need to know these terms yet — the AI tracks define them. If you have done the Core group properly, most of the AI material arrives as "oh — it's that idea again, with different constants." If you skip Core and start there, it will feel like a pile of unrelated jargon.
 
 ## Prerequisites, and what they're for
 
@@ -55,7 +62,7 @@ Every topic declares what it assumes. At the top of each page you'll see one of 
 :::note It guides, it never locks
 Nothing is gated. Read anything in any order. The graph exists because these pages genuinely assume things — a page that says "shard on conversation ID" only makes sense if [sharding](../02-building-blocks/sharding.html) is already in your head.
 
-Reading unprepared produces recognition. Reading prepared produces understanding. If you're short on time, read anyway and backfill the gaps the page exposes — that's a legitimate strategy, just a slower one per unit of retention.
+Reading unprepared produces recognition ("I've seen this"). Reading prepared produces understanding ("I could explain this"). If you're short on time, read anyway, then go back and fill in whatever earlier page the current one assumed you knew. That's a legitimate strategy — you just remember less per hour spent than if you'd read in order.
 :::
 
 Mark a page complete with the button on it. That's what feeds the readiness check, and it's stored against your account so it follows you across devices.
@@ -66,7 +73,7 @@ Mark a page complete with the button on it. That's what feeds the readiness chec
 
 The intended path. Read Core Systems in order, then choose: AI Systems if that's where you're heading, Applied Design if you want to consolidate first. Either order works; both is better.
 
-The one change that matters: **for every case study and build, write your own design before reading the page.** Twenty minutes, on paper, timeboxed. Then read and diff.
+The one change that matters: **for every case study and build, write your own design before reading the page.** Twenty minutes, on paper, timeboxed. Then read the page and compare it with your sketch point by point — what did they do that you didn't, and why?
 
 :::goat Why the diff is the whole exercise
 Reading a finished design produces *recognition* — "yes, that makes sense." Designing produces *generation* — building the thing from nothing. These are different skills, stored differently, and only one of them is what you actually do at work.
@@ -120,7 +127,9 @@ Something to do rather than read. These are the highest-value part of any page.
 
 **Always state the tradeoff, not just the choice.**
 
-"I'll use Cassandra" is a weak position even when Cassandra is correct. "I'll use Cassandra — the access pattern is write-heavy with a known partition key, and I can accept eventual consistency on the read path because a stale like count for 200 ms is harmless; if I needed read-your-writes here I'd reconsider" is a strong position even if the conclusion turns out wrong.
+"I'll use Cassandra" is a weak position even when Cassandra is correct. "I'll use Cassandra — the access pattern is write-heavy with a known partition key, and I can accept eventual consistency on the read path because a stale like count for 200 ms is harmless; if I needed read-your-writes here I'd reconsider" is a strong position even if the conclusion turns out wrong. (*Read-your-writes* means a user always sees their own changes immediately; you'll meet it in [consistency models](../01-foundations/consistency-models.html).)
+
+Notice what the second version contains: **why** the choice fits (lots of writes, a known key to split the data by), **what you're giving up** (readers may briefly see an old value), and **what would change your mind**.
 
 The difference isn't presentation. A choice without its tradeoff is a memorised association, and it doesn't transfer to the next problem. A choice with its tradeoff is a piece of reasoning you can rerun when the constraints change — which they always do.
 

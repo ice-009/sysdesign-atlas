@@ -22,7 +22,7 @@ prereqs: [consistency-models, cap-pacelc]
 Answer that, and the datastore choice usually falls out. Lead with the technology name and you've skipped the reasoning that gets scored.
 
 :::interview The opening move
-"Before I pick a database, let me state the access patterns: writes are ~3K/s appends keyed by user; reads are ~250K/s point lookups by post ID plus a range scan of a user's recent posts. There are no cross-entity joins on the hot path. Given that, I'd…" — now the conclusion is defensible, and a disagreement is about the *premise*, which is the argument worth having.
+"Before I pick a database, let me state the access patterns: writes are ~3K/s appends keyed by user; reads are ~250K/s point lookups by post ID plus a range scan of a user's recent posts. None of the frequent requests need to join data across different kinds of record. Given that, I'd…" — now the conclusion is defensible, and a disagreement is about the *premise*, which is the argument worth having.
 :::
 
 ## Relational databases
@@ -44,7 +44,7 @@ Postgres, MySQL, and friends. Data in tables with a fixed schema, related by key
 - **Rigid schema** — migrations on huge tables need care (though `ADD COLUMN` with a default is cheap in modern Postgres).
 
 :::goat The honest default
-"I'd start with Postgres." At the scale of most interview prompts, that's correct, and saying it confidently is a *senior* signal, not a naive one. Then add the threshold: "I'd revisit when sustained writes approach ~30K/s or the working set stops fitting in RAM." Candidates who reach for Cassandra at 500 QPS are demonstrating that they match technologies to prestige rather than to requirements.
+"I'd start with Postgres." At the scale of most interview prompts, that's correct, and saying it confidently is a *senior* signal, not a naive one. Then add the threshold: "I'd revisit when sustained writes approach ~30K/s or the working set — the data queries touch regularly — stops fitting in RAM." Candidates who reach for Cassandra at 500 QPS are demonstrating that they match technologies to prestige rather than to requirements.
 :::
 
 Note also that "SQL doesn't scale" is increasingly outdated: **NewSQL** systems (Spanner, CockroachDB, TiDB, Vitess, Aurora) offer horizontal scale with SQL and transactions, paying for it in latency (cross-node coordination) and cost. Naming this category is worth doing — it defeats the false dichotomy the question implies.
@@ -67,20 +67,20 @@ A dictionary spread across many machines. `get(key)`, `put(key, value)`. The val
 
 Self-describing documents (JSON-ish) in collections. Queryable *inside* the document, and nested structures are stored together.
 
-**Strengths:** flexible schema (genuinely useful when different records have different fields — product catalogs, user-generated content). Fetching one aggregate is one read with no joins, since related data is embedded.
+**Strengths:** flexible schema (genuinely useful when different records have different fields — product catalogs, user-generated content). Fetching one whole object — say, an order with its line items and shipping address — is one read with no joins, because the related data is embedded inside the same document.
 
-**Limits:** denormalization means duplicated data, so updates touch many documents. Cross-document transactions exist in modern versions but are not the design center. Joins are weak.
+**Limits:** denormalization means duplicated data, so updates touch many documents. Transactions that span several documents exist in modern versions, but the store is not built around them: they are slower and more limited than in a relational database. Joins are weak.
 
 **Use for:** content management, catalogs, event/activity records, user profiles with varying fields.
 
-**The modeling rule:** embed what you read together, reference what you update independently. Getting this wrong — either a 16 MB document because you embedded an unbounded array, or full normalization that reproduces SQL badly — is the usual failure.
+**The modeling rule:** embed what you read together, reference what you update independently. An order's line items are always shown with the order, so embed them. The customer who placed it changes their address on their own schedule, so store the customer separately and keep just their ID in the order. Getting this wrong is the usual failure, in one of two directions. Embed an array that grows without limit (every comment ever posted on a popular item) and the document hits MongoDB's 16 MB size cap. Or split everything into separate documents linked by ID, and you've rebuilt a relational schema without the joins that make one work.
 
 ### Wide-column stores
 *Cassandra, ScyllaDB, HBase, Bigtable*
 
 Every row is addressed by two things: a **partition key**, which decides *which machine* holds it, and a **clustering key**, which decides *what order* rows sit in on that machine. So "all messages in chat 42, newest first" is one partition read in sorted order — which is exactly why these stores are so fast at that shape of question.
 
-**Strengths:** exceptional write throughput ([LSM-based](../04-data/storage-engines.html), so writes are sequential appends), linear scale, no single point of failure (peer-to-peer, no leader), tunable consistency, and outstanding performance for time-ordered range scans within a partition.
+**Strengths:** exceptional write throughput ([LSM-based](../04-data/storage-engines.html), so writes are sequential appends), linear scale, no single point of failure (peer-to-peer, no leader), **tunable consistency** (each query chooses how many replicas must respond — one for speed, a majority for stronger guarantees), and outstanding performance for time-ordered range scans within a partition.
 
 **Limits:** **you must know your queries before you design the tables.** Nothing works out a query plan for you, and joins don't exist. A question you didn't design for means a new table, filled by a new write path. Deleting doesn't remove data either — it writes a **tombstone**, a marker saying "this is gone", which is itself data you now have to read past until it's cleaned up.
 
@@ -91,11 +91,11 @@ Every row is addressed by two things: a **partition key**, which decides *which 
 
 Nodes and edges as first-class citizens, with relationship traversal as the primitive.
 
-**Strengths:** multi-hop traversals ("friends of friends who like X") that would be self-joins of exponential cost in SQL run in time proportional to the result set, not the dataset.
+**Strengths:** multi-hop traversals ("friends of friends who like X"). In SQL each hop is another join of the friendships table with itself, and the intermediate results multiply with every hop. A graph database stores each node's connections directly alongside it, so it just follows pointers outward from the starting node. The cost grows with how much of the graph you actually walk, not with the size of the whole dataset.
 
 **Limits:** hard to shard (relationships cross partitions by nature), narrower operational ecosystem, and often unnecessary — one or two hops is fine in a relational database with the right indexes.
 
-**Use for:** social graphs, fraud rings, recommendation networks, permission hierarchies, knowledge graphs. Note that most large social networks do **not** use a graph database for the primary store; they use sharded MySQL or similar with a graph-shaped API layer on top. Knowing that is a nice piece of nuance.
+**Use for:** social graphs, fraud rings, recommendation networks, permission hierarchies, knowledge graphs. Note that most large social networks do **not** use a graph database for the primary store; they use sharded MySQL or similar, with a service on top that exposes graph-style operations like "get this user's friends" (Facebook's TAO is the famous example). Knowing that is a nice piece of nuance.
 
 ## The decision framework
 
@@ -123,8 +123,8 @@ Real systems use several stores, each for what it's good at. Proposing this — 
 | Sessions, rate limits | Redis | Sub-ms, TTL native, disposable |
 | Message / event history | Cassandra | Write-heavy, time-ordered, huge volume |
 | Photos, video | S3 + CDN | Cheap bytes; DBs are a terrible fit for blobs |
-| Full-text search | Elasticsearch | Inverted index, relevance ranking |
-| Feed / analytics rollups | ClickHouse / Druid | Columnar aggregation |
+| Full-text search | Elasticsearch | Inverted index (word → documents containing it), relevance ranking |
+| Feed / analytics rollups | ClickHouse / Druid | Columnar storage: sums over one column read only that column |
 | Recommendations | Precomputed → Redis | Latency; compute offline |
 
 The cost to acknowledge: every additional store is operational surface, another failure mode, another consistency boundary, and another thing on-call must understand. "I'd use three datastores here, and here's why each earns its place" is strong; naming seven without justification is the buzzword failure mode.
@@ -132,7 +132,7 @@ The cost to acknowledge: every additional store is operational surface, another 
 ## Common traps
 
 - **Choosing by scale you don't have.** Cassandra at 200 QPS is a mistake that costs you joins, transactions, and ad-hoc queries in exchange for nothing.
-- **"NoSQL is schemaless, so no modeling needed."** Backwards. The schema moves from the database into your application, where it's enforced by nothing and understood by no one. NoSQL demands *more* upfront modeling because you can't fix mistakes with a new index.
+- **"NoSQL is schemaless, so no modeling needed."** Backwards. The schema moves from the database into your application, where it's enforced by nothing and understood by no one. NoSQL demands *more* upfront modeling. In Postgres, a query you didn't plan for usually just needs a new index. In a key-value or wide-column store, it can mean a new table and rewriting how data is written.
 - **Ignoring the join you'll need later.** Denormalization is a bet that the access pattern won't change. Sometimes right; make it knowingly.
 - **Forgetting operational cost.** Managing a Cassandra ring is a specialist skill. If the team is three engineers, that's a real argument against it — and mentioning team/operational fit is a mature thing to say in a design interview.
 

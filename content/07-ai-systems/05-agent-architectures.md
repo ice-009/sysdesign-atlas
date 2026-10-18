@@ -30,7 +30,7 @@ Strip away the framing and an agent is a loop:
 
 Twelve lines. Everything hard about agents is in what that loop omits: what happens when the tool fails, when the model loops, when the context overflows, when the process crashes on step 14 of 20, when the cost passes a hundred dollars, and when a tool call has an irreversible side effect.
 
-**An agent is a distributed system with a nondeterministic scheduler.** Treating it as a prompt engineering problem is why so many agent projects stall at the demo.
+**An agent is a distributed system with a nondeterministic scheduler.** Like any distributed system, it calls out to services that fail, time out, and change things in the outside world. And the "scheduler" — the part that decides what runs next — is the model, which may choose differently every time you run the same task. Treating it as a prompt engineering problem is why so many agent projects stall at the demo.
 
 ## Tool definitions are an API contract
 
@@ -82,7 +82,7 @@ There is a strong pull toward maximum autonomy — one agent, all the tools, let
 
 Constrained patterns are better on every production axis:
 - **Predictable cost.** A chain has a known number of model calls; a loop does not.
-- **Debuggable.** When step 3 of a 5-step chain fails you know exactly where. When an autonomous loop produces the wrong answer on turn 12, you have a transcript to read.
+- **Debuggable.** When step 3 of a 5-step chain fails you know exactly where. When an autonomous loop produces the wrong answer on turn 12, there's no single step that failed — just a long transcript to read and guess from.
 - **Testable.** You can unit-test a step. You cannot unit-test emergent behaviour.
 - **Better quality**, usually — structure that encodes what you know about the task beats rediscovering it every run.
 
@@ -139,7 +139,7 @@ Nothing in the loop guarantees it stops. The model decides each step, and a mode
 
 ## Failure and recovery
 
-Agents fail mid-trajectory, and the interesting question is what state you're left in.
+Agents fail mid-trajectory — partway through the sequence of model calls and tool calls that make up one run — and the interesting question is what state you're left in.
 
 | Failure | Handling |
 |---|---|
@@ -156,11 +156,11 @@ An agent that has sent an email, charged a card, or deleted a file cannot simply
 
 Three things are needed, and they're all familiar from [distributed transactions](../03-distributed/distributed-transactions.html):
 
-1. **Idempotency keys on every mutating tool.** The same logical call executed twice does the work once. This is the single most important property and it must be enforced in the tool, not hoped for in the prompt.
+1. **Idempotency keys on every mutating tool.** The same logical call executed twice does the work once — for example, `send_email` receives a key like `run-8812-step-6`, and the email service refuses a second send with a key it has already seen. This is the single most important property and it must be enforced in the tool, not hoped for in the prompt.
 2. **A durable trajectory log.** Every step — model call, tool call, result — persisted before the next step begins, so a restart resumes rather than restarts.
-3. **Explicit compensation** for irreversible actions, or a human approval gate in front of them.
+3. **Explicit compensation** for irreversible actions — a defined follow-up action that undoes the effect, like refunding a charge — or a human approval gate in front of them.
 
-Note that this makes the tool boundary the transaction boundary, and the design question becomes: which of my tools are safe to retry? Answer it per tool, and mark them.
+Note that this makes the tool boundary the transaction boundary: each tool call either happened or didn't, and there's no way to roll back several of them together. So the design question becomes: which of my tools are safe to retry? Answer it per tool, and mark them.
 :::
 
 ## Human in the loop
@@ -191,7 +191,7 @@ Harder than evaluating a single response, because the trajectory matters as much
 - **Trajectory efficiency** — how many steps and tokens versus optimal?
 - **Tool selection accuracy** — right tool, right arguments, measurable per call.
 - **Recovery rate** — when a tool failed, did it recover or spiral?
-- **Cost distribution** — the p99 matters more than the mean; that's where the runaway loops live.
+- **Cost distribution** — the p99 matters more than the mean. A handful of runs that loop for 200 steps barely move the average, but they show up in the p99 and dominate the bill.
 
 **Build a fixed set of tasks with verifiable outcomes.** Not "did it write a good summary" but "did the file get created with the right content", "did the test pass", "was the correct customer record updated". Verifiable outcomes make regression testing possible, and without them agent development is anecdote-driven.
 

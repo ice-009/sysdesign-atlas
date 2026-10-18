@@ -14,10 +14,10 @@ unlocks: Modelling objects whose behaviour depends on their current state, with 
 3. Button presses arrive on many threads. Does each lift's state need a lock?
 :::
 
-Parking lot tests breaking a problem into classes. This one tests **state and policy**: an object whose allowed actions depend on what it's currently doing, plus a decision with no single right answer. Interviewers like it because the obvious design — a boolean called `isMoving` and a list of floors — collapses the moment they add a requirement.
+Parking lot tests breaking a problem into classes. This one tests **state and policy**: an object whose allowed actions depend on what it's currently doing, plus a decision with no single right answer. Interviewers like it because the obvious design — a boolean called `isMoving` and a list of floors — collapses the moment they add a requirement. Add "doors" and you need `isDoorOpen`; add "out of service" and you need a third flag. Soon there are eight combinations of flags, some of them impossible (moving *and* doors open), and every method has to check them all.
 
 :::interview What's really being tested
-Two things. First: do you model states properly, or accumulate booleans? Second: when asked "which lift answers this call?", do you say "the nearest one" and stop, or do you notice that this is a *policy* and put it behind an interface? The second one is the seniority tell.
+Two things. First: do you model states properly, or accumulate booleans? Second: when asked "which lift answers this call?", do you say "the nearest one" and stop, or do you notice that this is a *policy* — a rule with several reasonable answers that the building's owner may want to change — and put it behind an interface? Noticing that is what marks a senior answer.
 :::
 
 ## 1 · Requirements (0–5)
@@ -30,7 +30,7 @@ Assume: a building with F floors and N lifts, both kinds of button, doors modell
 - Someone presses **up or down on a floor** (an outside call) or **a floor button inside a lift** (an inside request).
 - The system picks a lift for each outside call, and each lift serves its own requests in a sensible order.
 - Doors open on arrival, stay open a moment, then close.
-- A moving lift keeps going in its current direction while it still has requests that way. This is the rule that makes it feel like a lift rather than a taxi.
+- A moving lift keeps going in its current direction while it still has requests that way. This is the rule that makes it feel like a lift rather than a taxi: a taxi drives to whoever asked first, while a lift picks people up in floor order as it passes.
 
 **Qualities that shape the design**
 - Illegal moves must be impossible — never moving with the doors open.
@@ -58,7 +58,7 @@ The decision that matters, said out loud:
 
 ## 3 · The state machine (12–20)
 
-A **state machine** is just an object that can be in one of a few named states, with rules about which state can follow which. Draw the moves — a table beats prose here, and it makes "doors open while moving" impossible by construction.
+A **state machine** is just an object that can be in one of a few named states, with rules about which state can follow which. Draw the moves — a table beats prose here. If the table has no arrow from "doors open" to "moving", then "moving with the doors open" can't happen: the code refuses any move the table doesn't list, so you don't have to remember to check for it.
 
 ```diagram
         ┌──────────────────────── request arrives ─────────────────┐
@@ -194,7 +194,7 @@ class ElevatorController implements Runnable {
 }
 ```
 
-**Say this:** *"A lift's own state is touched by one thread only, so it needs no locks — other threads just drop requests into its queue. The dispatcher is the one genuinely shared piece, and it only reads a snapshot of each car, so a slightly stale reading costs a slightly worse choice, never a broken lift."*
+**Say this:** *"A lift's own state is touched by one thread only, so it needs no locks — other threads just drop requests into its queue. The dispatcher is the one genuinely shared piece, and it only *reads* each car's floor and direction — it never changes them. If a car moves a floor just after the dispatcher looked, the worst outcome is a slightly worse choice of lift, never a broken one."*
 
 That last clause matters: **say what a race would actually cost.** Sometimes the honest answer is "a worse decision, not a wrong one", and noticing that is stronger than locking everything.
 

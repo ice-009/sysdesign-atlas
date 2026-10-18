@@ -86,9 +86,9 @@ Requests pass through many caches. Know all of them — most discussions name on
 - **[CDN](cdn.html)** — geographically distributed edge. Best for static assets and increasingly for cacheable API responses.
 - **In-process (local) cache** — a hash map in the application's memory. Nanosecond access, no network. Costs: each server has its own copy (memory × N), and consistency across the fleet is hard. Best for small, hot, slow-changing data (feature flags, config, hot metadata).
 - **Distributed cache** — Redis/Memcached cluster. Shared by all app servers, so one copy and one invalidation. Costs ~0.5 ms network round trip.
-- **Database cache** — buffer pool / page cache. Free and automatic; the reason "does the working set fit in RAM?" is the most important database performance question.
+- **Database cache** — buffer pool / page cache: the database keeps recently used disk pages in memory. Free and automatic. This is why "does the **working set** fit in RAM?" is the most important database performance question — the working set is the data your queries actually touch regularly. If it fits in memory, most reads never touch disk; if it doesn't, the database keeps fetching from disk and slows down sharply.
 
-Many high-traffic systems use a **two-tier** cache: a small local cache in front of the distributed cache to absorb the hottest keys and cut network calls. Mentioning this — with the caveat that local tiers make invalidation harder and need short TTLs — is a good depth signal.
+Many high-traffic systems use a **two-tier** cache: a small local cache in front of the distributed cache to absorb the hottest keys and cut network calls. Mentioning this is a good depth signal — with a caveat. When the data changes, you can delete it from Redis in one place, but every server's local copy stays stale. So local tiers need short **TTLs** (time to live: an expiry time stamped on each cache entry, after which it is thrown away), which caps how long any server can serve an old value.
 
 ## Write strategies
 
@@ -112,10 +112,10 @@ Cache is never stale, but every write pays both latencies, and you cache data no
 
 **Write-behind (write-back)** — write to cache, acknowledge, flush to DB asynchronously.
 
-Very fast writes, and it coalesces repeated updates to the same key (excellent for counters). **You can lose data** if the cache dies before flushing. Acceptable for view counts; not for orders.
+Very fast writes, and it coalesces repeated updates to the same key: if a view counter is incremented 1,000 times between flushes, the database receives one write of the final value instead of 1,000 writes (excellent for counters). **You can lose data** if the cache dies before flushing. Acceptable for view counts; not for orders.
 
 :::interview Invalidate, don't update
-On a write, **delete** the cache key rather than writing the new value into it. Two concurrent updates that each write the cache can land in the opposite order from how they land in the DB, leaving the cache permanently wrong. Deletion is idempotent and self-correcting — the next read repopulates from the source of truth. This is a small detail that signals you've debugged real cache bugs.
+On a write, **delete** the cache key rather than writing the new value into it. Two concurrent updates that each write the cache can land in the opposite order from how they land in the DB, leaving the cache permanently wrong. Deletion is idempotent — deleting twice, or in either order, leaves the same result: no entry. It is also self-correcting: the next read misses and repopulates from the database, which is the source of truth. This is a small detail that signals you've debugged real cache bugs.
 :::
 
 ### The cache-aside race
@@ -128,14 +128,18 @@ Worth knowing because good interviewers ask:
   T1: writes v1 into cache        ← cache now permanently stale
 ```
 
-Fixes: short TTLs so the damage is time-bounded (usually sufficient and cheap); *delayed double delete* (delete, write, sleep briefly, delete again); or versioned writes that refuse to overwrite a newer value. In practice, **TTL as a safety net is the pragmatic answer** — and saying "every cache entry gets a TTL, because invalidation logic will eventually have a bug" is the kind of realism that scores.
+Fixes:
+
+- **Short TTLs**, so the stale entry expires on its own and the damage is time-bounded. Usually sufficient and cheap.
+- ***Delayed double delete*** — the writer deletes the key, writes the DB, sleeps briefly, then deletes again. The second delete removes any old value that a slow reader like T1 slipped in during the gap.
+- **Versioned writes** — store a version number with each value, and refuse to overwrite a cached value with an older version. In practice, **TTL as a safety net is the pragmatic answer** — and saying "every cache entry gets a TTL, because invalidation logic will eventually have a bug" is the kind of realism that scores.
 
 ## Eviction policies
 
 When the cache is full, something must go.
 
 - **LRU** — evict least recently used. The sensible default; matches temporal locality. Weakness: a large scan (a batch job reading everything once) flushes your hot set — *cache pollution*.
-- **LFU** — evict least frequently used. Resistant to scan pollution; slow to adapt when popularity shifts. Usually implemented with decay (Redis's LFU) to handle aging.
+- **LFU** — evict least frequently used. Resistant to scan pollution, since items read once by a scan never build up a high count. But it is slow to adapt when popularity shifts: yesterday's viral post keeps its huge count and refuses to leave. So it is usually implemented with **decay** (as Redis's LFU does) — counts shrink over time, letting old favourites age out.
 - **FIFO** — evict oldest inserted. Rarely what you want.
 - **TTL-based** — evict on expiry regardless of use. Not really an eviction policy but a freshness policy; combine with LRU.
 - **Segmented LRU / ARC / W-TinyLFU** — adaptive hybrids that resist pollution while adapting to shifts. W-TinyLFU (used by Caffeine) is what modern in-process caches use.
@@ -148,7 +152,7 @@ This is the section that decides whether the design survives contact with realit
 
 ### 1. Cache stampede (thundering herd)
 
-A popular key expires. A thousand concurrent requests all miss simultaneously and all hit the database for the same value. The database, sized for the cached load, falls over.
+A popular key expires. A thousand concurrent requests all miss simultaneously and all hit the database for the same value. The database was sized to handle only the small share of traffic that misses the cache, not a thousand identical queries at once — so it overloads and starts failing.
 
 **Fixes:**
 
@@ -162,8 +166,8 @@ A popular key expires. A thousand concurrent requests all miss simultaneously an
 Requests for keys that **don't exist anywhere**. Every one misses the cache, hits the database, finds nothing, caches nothing — so the cache provides zero protection. Trivially weaponized: an attacker requests random nonexistent user IDs.
 
 **Fixes:**
-- **Cache the negative result** — store "this doesn't exist" for a short while (a **TTL**, or time to live, of 30–60 s is the expiry stamped on a cache entry). Simple and effective.
-- **[Bloom filter](bloom-filters.html)** of all existing keys in front of the cache. A negative answer is definitive, so you can reject without touching the database at all. Costs ~1.2 GB per billion keys at 1% false-positive rate.
+- **Cache the negative result** — store "this doesn't exist" for a short while (a TTL of 30–60 s). Simple and effective.
+- **[Bloom filter](bloom-filters.html)** of all existing keys in front of the cache. A Bloom filter is a compact structure that answers "have I seen this key?". When it says "no", it is always right, so you can reject the request without touching the database at all. (When it says "yes", it is occasionally wrong, which just costs one wasted lookup.) Costs ~1.2 GB per billion keys at 1% false-positive rate.
 - **Input validation** — reject malformed IDs before any lookup.
 
 ### 3. Cache avalanche
@@ -174,7 +178,7 @@ A large fraction of the cache expires or disappears at once — a mass TTL expir
 - **TTL jitter** again (handles the mass-expiry variant).
 - **Replication** so a single node loss doesn't drop its keys.
 - **Warm-up on restart** — never bring an empty cache into full traffic. Preload hot keys, or ramp traffic gradually.
-- **Circuit breaker in front of the DB** — when the cache is gone, shed load rather than let the database die. Degraded service beats no service.
+- **Circuit breaker in front of the DB** — a guard that notices the database is overloaded (errors or timeouts rising) and starts rejecting some requests immediately instead of passing them through. When the cache is gone, shed load this way rather than let the database die. Degraded service beats no service.
 
 :::goat The cold-start trap
 "If the Redis cluster restarts empty and we send it full production traffic, the database sees 100% of reads and dies — and then it dies *again* every time we try to recover, because the cache is still cold. I'd ramp traffic gradually and pre-warm the top keys from an offline job." Recovery being its own overload event is a genuinely production-flavored observation.
@@ -196,7 +200,7 @@ Volunteering this is a good signal, because it shows you see the cost side:
 - **Hit rate.** The headline number. Below ~80% for a read-heavy workload, ask whether the cache is earning its complexity.
 - **Latency p99**, cached vs uncached, so you know what a miss actually costs.
 - **Eviction rate.** High evictions mean the cache is undersized — you're paying for a cache that keeps throwing away things you're about to need.
-- **Key distribution / hot keys.** A single key taking 30% of traffic can saturate one Redis node regardless of cluster size. Fix by replicating that key across nodes with suffixes, or promoting it to local cache.
+- **Key distribution / hot keys.** A single key taking 30% of traffic can saturate one Redis node regardless of cluster size. Fix by storing copies of that key under several names (`trending:1`, `trending:2`, … `trending:8`) so they hash to different nodes, and having each reader pick one at random. Or promote it to the in-process local cache on every app server.
 
 :::exercise Size and defend a cache
 1. Requests follow a Zipf distribution over 10M keys. Caching the top 1% gives roughly what hit rate? What does going to the top 10% add — and is the extra memory worth it?
@@ -207,7 +211,7 @@ Volunteering this is a good signal, because it shows you see the cost side:
 :::
 
 :::paper Cache theory and practice
-*Web Caching and Zipf-like Distributions: Evidence and Implications* (Breslau et al., INFOCOM 1999) explains why hit rates follow the curve they do and why the tail is expensive.
+*Web Caching and Zipf-like Distributions: Evidence and Implications* (Breslau et al., INFOCOM 1999) explains why hit rates follow the curve they do, and why caching the long tail — the huge number of items that each get only a few requests — costs a lot of memory for very little extra hit rate.
 
 *Scaling Memcache at Facebook* (Nishtala et al., NSDI 2013) is the best production caching paper written — leases, stale sets, thundering herds, and the regional invalidation problem, all from real incidents. *TAO: Facebook's Distributed Data Store for the Social Graph* (Bronson et al., ATC 2013) covers the read-through variant.
 :::

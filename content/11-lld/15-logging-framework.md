@@ -114,7 +114,7 @@ log.debug("cart " + cart.toString() + " total " + cart.total());
 log.debug(() -> "cart " + cart + " total " + cart.total());
 ```
 
-In production DEBUG is off, but the first line still builds a string — `toString()` on a big cart, on every request. The second checks the level first and never runs the lambda. **Say this:** *"The level check happens before any work, and messages are built lazily, so a disabled log line costs one comparison."* It's the detail that shows you've thought about loggers on a hot path.
+In production DEBUG is off, but the first line still builds a string — `toString()` on a big cart, on every request — because Java works out a method's arguments before calling it. The second passes a lambda: a small function the logger *can* call later to build the message. The logger checks the level first and, with DEBUG off, never calls it. **Say this:** *"The level check happens before any work, and messages are built lazily, so a disabled log line costs one comparison."* It's the detail that shows you've thought about loggers in code that runs on every request, where small costs multiply.
 :::
 
 ## 4 · Appenders and layouts (20–27)
@@ -160,7 +160,7 @@ The `catch` that swallows the error is deliberate and worth pointing at: **a log
 
 ## 5 · Never slow the request (27–34)
 
-Writing to disk takes microseconds to milliseconds; sending over a network takes longer and sometimes hangs. If the request thread does that, logging becomes your latency. The fix is a queue:
+Writing to disk takes microseconds to milliseconds; sending over a network takes longer and sometimes hangs. If the thread serving the user's request does that writing itself, every request is slowed by however long the log write takes — and if the network hangs, the request hangs with it. The fix is a queue:
 
 ```diagram
    request threads ──append()──▶ [ bounded queue: 10,000 records ]
@@ -206,7 +206,7 @@ The decision you must state is **what happens when the queue is full**, because 
 | Drop new records | Requests stay fast | You lose lines, maybe the important ones |
 | Drop DEBUG/INFO first, keep WARN+ | Usually the right trade | A little more code |
 
-**Say this:** *"I'd never block the request thread. When the queue is full I drop low-level lines first and count what I dropped, so a 'dropped 1,204 lines' warning tells us it happened."* Bounded queues and an explicit full policy are [backpressure](../03-distributed/backpressure.html) at the scale of one process.
+**Say this:** *"I'd never block the request thread. When the queue is full I drop low-level lines first and count what I dropped, so a 'dropped 1,204 lines' warning tells us it happened."* Bounded queues and an explicit full policy are [backpressure](../03-distributed/backpressure.html) at the scale of one process — deciding in advance what a fast producer should do when the consumer behind it can't keep up.
 
 And on shutdown: a hook stops accepting records, drains the queue and flushes, so the last lines before a crash — the ones you most want — aren't lost.
 
@@ -241,12 +241,12 @@ public final class LogManager {
 
 Be ready to defend it, because [singletons draw objections](design-patterns.html): global state, hard to test. The honest answer: *"Logging is one of the few cases where a global is the right call — every class needs it, and threading a logger through every constructor is worse. I keep the singleton thin, and make the configuration replaceable so tests can install a fake appender."*
 
-**Changing levels at runtime** without a restart: the configuration is an immutable object held in a `volatile` field. A change builds a new configuration and swaps the reference in one step. Threads see the old one or the new one, never half of each — and nothing on the logging path takes a lock to read it.
+**Changing levels at runtime** without a restart: the configuration is an immutable object held in a `volatile` field (a field Java guarantees every thread reads fresh, rather than from a stale cached copy). A change builds a whole new configuration object and swaps the reference in one step. Threads see the old one or the new one, never half of each — and nothing on the logging path takes a lock to read it.
 
 ## 8 · Extensions
 
 **"Attach the request id to every line, without passing it around."**
-> "A per-thread context map (often called MDC): the web filter puts `requestId` into it at the start of a request and clears it at the end. `LogRecord` copies the map when created, so every line carries the id — and async appenders get the copy, not the live map."
+> "A per-thread context map (often called MDC): the web filter puts `requestId` into it at the start of a request and clears it at the end. `LogRecord` copies the map when created, so every line carries the id. The async appender gets that copy, not the live map — which matters, because by the time the writer thread gets to the line, the request may have finished and cleared its map."
 
 **"Too many logs from one noisy component."**
 > "A `Filter` on that logger: rate-limit to N lines a second, or sample 1 in 100 DEBUG lines. Filters stack in front of appenders without changing them."

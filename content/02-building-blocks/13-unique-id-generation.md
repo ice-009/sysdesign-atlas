@@ -17,11 +17,11 @@ prereqs: [sharding]
 
 Every distributed system needs to mint identifiers. The requirements conflict, which is what makes it an interview question:
 
-1. **Unique** — globally, forever, with no coordination on the hot path.
+1. **Unique** — globally, forever, without servers having to ask each other (or a central service) every time they create an ID. That per-ID check would sit on every single insert, the busiest code path you have.
 2. **Sortable by time** — if newer IDs are always larger, "the 20 most recent" is a range scan, paging through results is natural, and new rows are added at the end of the index rather than poked into the middle.
 3. **Compact** — 64 bits is one ordinary integer column, and fits in a CPU register; 128 bits doesn't.
 4. **High throughput** — millions per second, generated locally.
-5. **Non-guessable** (sometimes) — sequential IDs leak volume and enable enumeration of other users' resources.
+5. **Non-guessable** (sometimes) — sequential IDs leak how much business you do (order 5,000 today, order 5,900 tomorrow means ~900 orders a day), and let an attacker walk through other users' resources by trying the next number.
 
 Requirements 2 and 5 are in direct opposition; that tension is the heart of the discussion.
 
@@ -29,11 +29,13 @@ Requirements 2 and 5 are in direct opposition; that tension is the heart of the 
 
 A single database's `AUTO_INCREMENT` is perfect until you shard. Then every shard would produce ID 1, 2, 3 — collisions everywhere.
 
-**Patch 1 — stepped increments.** Shard *k* of *N* starts at *k* and steps by *N*: shard 0 gives 0, 4, 8; shard 1 gives 1, 5, 9. Works, but adding a shard breaks the scheme entirely.
+**Patch 1 — stepped increments.** Shard *k* of *N* starts at *k* and steps by *N*: shard 0 gives 0, 4, 8; shard 1 gives 1, 5, 9. Works, but adding a shard breaks the scheme entirely: with 5 shards every shard must now step by 5, and the new sequences collide with IDs the old step-by-4 scheme already handed out.
 
 **Patch 2 — a central ID service.** One database hands out IDs. Now you have a single point of failure and a network round trip on every insert.
 
-**Patch 3 — ticket/range allocation.** The central service hands out **blocks** ("you own 10,000–19,999"). Servers allocate locally and fetch a new block when low. This is genuinely good: coordination amortizes to near zero, and it's what several large systems actually use. Downsides: IDs are only roughly time-ordered across servers, and a server that dies wastes its unused block (harmless — you have 2⁶³ of them).
+**Patch 3 — ticket/range allocation.** The central service hands out **blocks** ("you own 10,000–19,999"). Servers allocate locally and fetch a new block when low. This is genuinely good. The server talks to the central service once per 10,000 IDs instead of once per ID, so the coordination cost spread across all those IDs is close to zero. It's what several large systems actually use.
+
+Downsides: IDs are only roughly time-ordered across servers — server A might still be handing out 10,500 from its old block while server B has started on 20,000, so a larger ID doesn't always mean newer. And a server that dies wastes its unused block (harmless — you have 2⁶³ of them).
 
 ## Snowflake IDs
 
@@ -55,7 +57,11 @@ The standard answer, and the one to lead with. It's a 64-bit number chopped into
 - **10 bits of machine ID** = 1,024 generators. Assigned via ZooKeeper/etcd, or derived from a pod ordinal or private IP.
 - **12 bits of sequence** = 4,096 IDs per millisecond per node = **4M/s per node**, ~4 billion/s across the cluster.
 
-**Properties you get:** globally unique with zero coordination after machine-ID assignment; **k-sortable** (roughly time-ordered, since the timestamp is the high-order component); compact; and locally generated, so no network call.
+**Properties you get:**
+- **Globally unique** with zero coordination once each machine has its ID.
+- **k-sortable** — roughly time-ordered. The timestamp sits in the leftmost (most significant) bits, so an ID minted later is always a bigger number than one minted earlier. "Roughly" because two machines' clocks may differ by a few milliseconds, and IDs within the same millisecond are ordered by machine ID, not true time.
+- **Compact** — one 64-bit integer.
+- **Locally generated**, so no network call.
 
 **The two failure modes to name — this is where the depth is:**
 
@@ -74,7 +80,13 @@ It is easy to overlook, and it is the single most interesting property of the sc
 
 **UUIDv4** — 122 random bits. Collision probability is negligible (you'd need on the order of 10¹⁸ UUIDs for a 50% chance). Zero coordination, unguessable.
 
-**The problem:** randomness destroys locality. In a clustered index (InnoDB), rows are stored in primary key order, so random keys mean every insert lands in a random page — page splits, fragmentation, and a working set that can't stay cached. On a large table this can be several times slower than sequential inserts. This is a *real* production issue and a great thing to raise.
+**The problem:** randomness destroys locality. In a **clustered index** (MySQL's InnoDB works this way), the rows themselves are stored on disk in primary key order, in fixed-size pages. With increasing keys, every insert goes to the last page, which is already in memory. With random keys, each insert lands in a random page somewhere in the table:
+
+- That page has to be read from disk if it isn't cached.
+- If it's full, it has to be split in two (a **page split**), leaving half-empty pages behind (fragmentation).
+- The set of pages you're actively writing to (the **working set**) is the whole table, which is too big to keep in memory.
+
+On a large table this can be several times slower than sequential inserts. This is a *real* production issue and a great thing to raise.
 
 **UUIDv7** — the modern fix, and what to recommend today. A 48-bit Unix millisecond timestamp followed by random bits:
 
@@ -86,13 +98,16 @@ It is easy to overlook, and it is the single most interesting property of the sc
 
 Time-ordered like Snowflake, uncoordinated like v4, standard across languages. It costs 128 bits instead of 64 and reveals creation time — but it solves the index-locality problem cleanly. **For most systems, UUIDv7 is the right default**, with Snowflake reserved for when 64-bit compactness genuinely matters.
 
-**UUIDv1** — timestamp plus MAC address. Time-ordered but leaks the host MAC and orders bytes badly for sorting. Avoid.
+**UUIDv1** — timestamp plus MAC address. It leaks the generating machine's MAC (hardware) address. And although it contains a timestamp, the timestamp's low-order bits are stored first, so sorting v1 UUIDs as text or bytes does *not* sort them by time. Avoid.
 
 ## Sortable vs unguessable
 
 You usually can't have both, and the correct answer is to stop trying.
 
-Sequential and time-ordered IDs leak information: a competitor can register two accounts an hour apart and read your signup rate off the ID delta; an attacker can enumerate `/orders/1001`, `/orders/1002`.
+Sequential and time-ordered IDs leak information:
+
+- A competitor can register two accounts an hour apart and subtract the IDs to get your signups per hour.
+- An attacker can enumerate — try `/orders/1001`, `/orders/1002`, and so on — to find other people's orders.
 
 The clean resolution is **two identifiers**:
 
@@ -103,15 +118,18 @@ The clean resolution is **two identifiers**:
 
 The database gets locality and compactness; the outside world gets an opaque token. Add an index on `public_id` for lookups.
 
-**Never rely on unguessable IDs as authorization.** Object-level access control still has to check that the requester owns the resource — an unguessable ID is defense in depth, not a permission system. Saying this is a small security-awareness signal that lands well.
+**Never rely on unguessable IDs as authorization.** Every request for `/orders/{id}` still has to check that the logged-in user actually owns that order. IDs leak — in logs, browser history, shared screenshots — and anyone holding a leaked ID would otherwise get straight in. An unguessable ID is *defence in depth* (an extra layer that makes attacks harder), not a permission system. Saying this is a small security-awareness signal that lands well.
 
 ## Short IDs for URLs
 
 For a [URL shortener](../05-case-studies/url-shortener.html) you need something *human-typable* — 7 characters, not 20.
 
-**Base62 encoding** (`0-9a-zA-Z`) of a counter gives 62⁷ ≈ 3.5 trillion combinations in 7 characters. Sequential counters make these guessable and enumerable, so the usual fix is either to encode a **pre-generated randomly-shuffled key** taken from a pool, or to encrypt the counter with a format-preserving cipher so the output looks random but remains a bijection (no collisions, ever, and no lookup table).
+**Base62 encoding** (`0-9a-zA-Z`) of a counter gives 62⁷ ≈ 3.5 trillion combinations in 7 characters. But a plain counter makes the codes guessable — `abc123` is followed by `abc124`. The usual fixes:
 
-**Hash-then-truncate** (take the first 7 chars of an MD5) is the tempting alternative and it's worse: truncation makes collisions likely well before you exhaust the space (birthday bound), so you need a collision check and retry loop on every insert.
+- **Pre-generate keys and shuffle them.** Fill a pool with codes in random order, and hand out the next one from the pool.
+- **Encrypt the counter** with a *format-preserving cipher* — encryption whose output is the same size and shape as the input. Counter 1,000 becomes some random-looking 7-character code. Because encryption is reversible, two different counters can never produce the same code, so there are no collisions, ever, and no lookup table to store.
+
+**Hash-then-truncate** (take the first 7 chars of an MD5) is the tempting alternative and it's worse. Truncated hashes collide much sooner than you'd expect: by the **birthday bound**, with N possible codes you reach a 50% chance of a collision after only about √N codes — around 2 million for 3.5 trillion codes, nowhere near exhausting the space. So you need a collision check and retry loop on every insert.
 
 ## Choosing
 

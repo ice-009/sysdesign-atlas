@@ -82,6 +82,8 @@ Retrieval then becomes geometry: find the points nearest the question's point.
    → the recall/latency knob is explicit and tunable
 ```
 
+HNSW builds a graph where each vector is linked to a few of its near neighbours, with extra long-range links layered on top. A search starts somewhere, keeps hopping to whichever neighbour is closer to the query, and stops when no neighbour is closer. It doesn't check every vector, so it's fast — but it can occasionally miss the true nearest one, which is why recall is 95–99% rather than 100%.
+
 **Sizing, because it drives cost:**
 
 ```diagram
@@ -98,7 +100,7 @@ Retrieval then becomes geometry: find the points nearest the question's point.
 
 Newer schemes go further. Binary and **RaBitQ**-style quantization (SIGMOD 2024) store about one bit per dimension — 32× smaller than 4-byte floats — then re-score the shortlist with full-precision vectors to keep recall high. And for a huge corpus that's queried rarely, vector indexes on object storage (Amazon S3 Vectors, generally available since December 2025) trade higher query latency for a small fraction of the cost of keeping everything in RAM.
 
-**Metadata filtering is where people get burned.** "Search only documents this user can access" sounds trivial and isn't: filtering *after* retrieval can leave you with nothing (all top-100 results were inaccessible), while filtering *during* graph traversal degrades the index's connectivity assumptions. Use an index that supports native filtered search, and treat permissions as a first-class part of the query rather than a post-filter.
+**Metadata filtering is where people get burned.** "Search only documents this user can access" sounds trivial and isn't. Filtering *after* retrieval can leave you with nothing: if all top-100 results were documents this user can't see, there's nothing left to answer from. Filtering *during* the graph search has a different problem: the search moves by hopping between neighbouring vectors, and if most of those neighbours are forbidden, the path breaks and the search gets stuck before reaching the good matches. Use an index that supports native filtered search, and treat permissions as a first-class part of the query rather than a post-filter.
 
 :::trap Permissions in RAG are a real security boundary
 If retrieval ignores access control, the model will happily summarize a document the user was never allowed to read — and it'll do so fluently and convincingly. Filter at retrieval time using the *requesting user's* permissions, never post-hoc on the generated answer. This is one of the most common serious bugs in production RAG systems, and raising it unprompted is a strong signal.
@@ -113,6 +115,8 @@ Pure vector search has a specific, predictable weakness: it's bad at exact match
      vector search → semantically similar error discussions
                      ...but possibly not the exact code
      keyword (BM25) → exact match, immediately
+                     (BM25 = the standard keyword-ranking
+                      formula used by search engines)
 
    Query: "how do I make the app faster"
      keyword  → matches on "faster", misses "optimize",
@@ -128,7 +132,7 @@ They fail in opposite directions, so run both and fuse:
    vector top-100 ─┘
 ```
 
-Reciprocal rank fusion combines by *rank* rather than raw score, which sidesteps the problem that BM25 scores and cosine similarities aren't comparable quantities.
+Reciprocal rank fusion combines by *rank* rather than raw score. Each document gets `1 / (k + its rank)` from each list (k is a constant, often 60), and the two numbers are added. A document ranked 2nd by keywords and 5th by vectors beats one ranked 1st by only one of them. Using ranks sidesteps the problem that a BM25 score of 14.2 and a cosine similarity of 0.83 aren't on the same scale, so you can't add them directly.
 
 **Hybrid beats either approach alone in essentially every published evaluation.** Identifiers, names, error codes, and version numbers need lexical matching; conceptual questions need semantic matching. Real queries contain both.
 
@@ -182,11 +186,11 @@ The index is a **derived store**. The documents are the source of truth.
                           └───────────────────┘
 ```
 
-Same [CDC](../data/cdc-outbox.html) pattern as keeping a search index in sync — and the same rule applies: **never dual-write.** Write the document, let the pipeline derive the index.
+Same [CDC](../data/cdc-outbox.html) pattern as keeping a search index in sync — and the same rule applies: **never dual-write.** Dual-writing means your application saves the document *and* separately updates the index. If one write succeeds and the other fails, the two silently disagree, and nothing ever fixes it. Instead, write only the document and let the pipeline derive the index from the change stream.
 
 **Deletes matter more than you'd expect.** A document removed from the source must leave the index promptly, or the model will cite content that no longer exists — or that the user is no longer allowed to see. Treat deletion as high-priority, not eventual.
 
-**Re-embedding is a migration.** Changing the embedding model invalidates every vector. Build the new index alongside the old, verify, then flip an alias — the same zero-downtime pattern as a search reindex.
+**Re-embedding is a migration.** Changing the embedding model invalidates every vector. Build the new index alongside the old, verify it, then flip an alias — queries go to a name like `docs-current` that points at an index, and you repoint that name from the old index to the new one in one step. If the new one misbehaves, you point it back. It's the same zero-downtime pattern as a search reindex.
 
 ## Phase 7 — Evaluation
 
@@ -202,6 +206,8 @@ Without measurement you're guessing, and RAG failures are quiet.
    → keep a labelled question/answer set and re-run it on
      EVERY change to chunking, embeddings, or prompts
 ```
+
+**recall@k** asks whether the right chunk appears anywhere in the top *k* results. **MRR** (mean reciprocal rank) rewards putting it near the top: rank 1 scores 1, rank 2 scores ½, rank 4 scores ¼, averaged over all test questions.
 
 Attribute failures correctly: if recall@50 is poor, no prompt change will help — fix retrieval. If retrieval is good but answers are wrong, the problem is generation. Debugging the wrong half is the most common way teams waste months here.
 

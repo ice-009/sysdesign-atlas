@@ -60,7 +60,7 @@ Don't guess. Ask one sentence: *"Would you like the class design for this as a l
 
 **In HLD:** scoping the problem, doing arithmetic that actually changes a decision, a data model with a stated rule for splitting the data, walking one request end to end, two proper deep dives, and naming what breaks first at ten times the traffic. Depth beats breadth — one component explained properly outweighs six merely listed.
 
-**In LLD:** listing the entities, getting the relationships right (has-a versus is-a), putting interfaces where things genuinely vary, method signatures that read well, walking one operation through your objects, thread safety, and how cleanly a new requirement lands. Here, ability to absorb change beats completeness — a small design that bends beats a big one that lists every feature of today.
+**In LLD:** listing the entities, getting the relationships right (has-a versus is-a), putting interfaces where things genuinely vary, method signatures that read well, walking one operation through your objects, thread safety, and how cleanly a new requirement lands. Here, ability to absorb change beats completeness. A small design where a new requirement means adding one class beats a big one that covers every feature of today but has to be rewritten for tomorrow's.
 
 :::interview Say the altitude out loud
 Whichever round you're in, state your zoom level in the first minute: *"I'll design this as the class model for a single service. I'll assume one machine to start with, and I'll flag where that assumption breaks."*
@@ -70,7 +70,7 @@ Now you and the interviewer are looking at the same picture. If it's the wrong o
 
 ## When they move from one to the other
 
-This happens constantly in SDE-2 loops and it catches people out. You've spent 25 minutes on the architecture of a notification system, and the interviewer says: *"Let's zoom into the delivery service. What does the code look like?"*
+This happens constantly in SDE-2 (mid-level engineer) interview loops and it catches people out. You've spent 25 minutes on the architecture of a notification system, and the interviewer says: *"Let's zoom into the delivery service. What does the code look like?"*
 
 That is not a new question. It's an invitation to go one level down **on a box you already drew**. Three moves:
 
@@ -78,7 +78,7 @@ That is not a new question. It's an invitation to go one level down **on a box y
 2. **State what it promises.** "It takes a notification, picks a channel, sends it, reports the result." That promise is the class you're about to design.
 3. **Find what varies.** Channels differ (email, SMS, push) — so `Channel` is an interface. Retry rules differ per channel — so that's another one.
 
-Every zoom-in is those same three moves. Going the other way is rarer; the move there is: "if I run many copies of this, what data is shared, and where does it live?"
+Every zoom-in is those same three moves. Going the other way — from classes back up to architecture — is rarer; the move there is: "if I run many copies of this, what data is shared, and where does it live?"
 
 ```viz
 {
@@ -104,7 +104,7 @@ Using these precisely is free credibility.
 
 - **Idempotent** — doing it twice has the same effect as doing it once. In HLD that's about a network call being retried; in LLD it's about a method that's safe to call again after a half-finished attempt.
 - **Contract** — what something promises, regardless of how it's built. An API endpoint in HLD, an interface in LLD.
-- **Coupling** — how much changing this forces you to change that. Services joined by a direct call in HLD; classes joined by `new` in LLD.
+- **Coupling** — how much changing this forces you to change that. Services joined by a direct call in HLD; in LLD, a class that builds its helper with `new EmailSender()` is tied to that exact class and can't be handed a different one.
 - **Single writer** — the cheapest way to avoid two things clashing, at either level. One server owning a slice of data in HLD; one thread owning an object in LLD.
 
 :::goat Why the same ideas keep coming back

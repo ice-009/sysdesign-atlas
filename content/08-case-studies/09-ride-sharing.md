@@ -130,6 +130,8 @@ Full mechanics in [Geospatial Indexing](../02-building-blocks/geospatial.html). 
    right structure, and it handles this workload well.
 ```
 
+A **geohash** turns a latitude/longitude into a single number in which nearby places usually get nearby values. Redis stores drivers in a sorted set ordered by that number, so "drivers near this point" becomes a scan of a few small numeric ranges — fast to query and cheap to update.
+
 **The matching algorithm is more than "nearest":**
 
 ```diagram
@@ -160,7 +162,7 @@ WHERE driver_id=:d AND status='AVAILABLE';
 -- 0 rows → already taken, try the next candidate
 ```
 
-No distributed lock needed. The atomic compare-and-set *is* the mutual exclusion, and it's naturally fenced. Combined with a short offer TTL (if the driver doesn't accept in 15 s, the assignment expires and the driver returns to available), you get the same reserve-with-TTL pattern as [ticket booking](ticket-booking.html).
+No distributed lock needed. The update is an atomic compare-and-set ("change it only if it still has the value I expect"), and that *is* the mutual exclusion. It's also naturally fenced: there's no lock that can expire while a slow server still thinks it holds it — the database checks the driver's status at the very moment of the write. Combined with a short offer TTL (if the driver doesn't accept in 15 s, the assignment expires and the driver returns to available), you get the same reserve-with-TTL pattern as [ticket booking](ticket-booking.html).
 
 ## 6. Deep dive — the trip state machine
 
@@ -209,11 +211,11 @@ This is the [real-time delivery](../02-building-blocks/realtime.html) problem, s
 | Redis geo shard dies | That city loses matching until failover. **Bounded blast radius by design** — one city, not the platform. Drivers re-register position on reconnect, so the index rebuilds within seconds. |
 | Matching service dies mid-offer | The offer TTL expires; the driver returns to available; the rider's request is retried. No state is lost because the request is durable. |
 | Trip DB primary fails | New trips can't start (correct — better than losing trips). Failover with zero RPO; in-progress trips continue on the client and reconcile after. |
-| Payment fails after trip | Trip stays in `PAYMENT_PENDING`; retry asynchronously. The ride already happened — this is **forward recovery**, not compensation. |
+| Payment fails after trip | Trip stays in `PAYMENT_PENDING`; retry asynchronously. The ride already happened and can't be undone, so you keep pushing the trip *forward* until payment succeeds (**forward recovery**) rather than undoing earlier steps (compensation). |
 
 **Follow-ups:**
 - *"Surge pricing?"* — compute demand/supply ratios per geographic cell ([H3 hexagons](../02-building-blocks/geospatial.html) are well suited, since neighbours are equidistant) on a rolling window, published as a multiplier. Eventually consistent by nature and fine.
-- *"Ride pooling?"* — a much harder matching problem: you're now solving a dynamic vehicle routing problem with detour constraints. Batch matching over short windows beats greedy per-request assignment. Flagging the difficulty honestly is better than hand-waving.
+- *"Ride pooling?"* — a much harder matching problem: you're now planning routes for cars that keep picking up new riders on the way, while promising each rider their trip won't take too much longer than going alone (the detour constraint). Batch matching beats greedy per-request assignment: collect requests for a few seconds and match them all together, instead of locking in each rider's car the instant they ask — which might take the car a better pairing needed. Flagging the difficulty honestly is better than hand-waving.
 - *"Why not a database with PostGIS?"* — it would handle the *queries* fine, but not 1.25M writes/s of ephemeral data. The read pattern suits it; the write pattern doesn't. Naming exactly which half fails is the precise answer.
 - *"How do you prevent a driver gaming location?"* — server-side plausibility checks (speed between updates, GPS accuracy metadata), and never trust client-reported distance for fare calculation — recompute from the recorded path.
 

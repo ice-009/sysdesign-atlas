@@ -105,9 +105,9 @@ For replication (Dynamo-style), walk clockwise and take the next **R distinct ph
 
 ## Where it's used
 
-- **Distributed caches** — Memcached clients, Redis Cluster (which uses 16,384 fixed hash slots, a close relative of the pre-split approach).
+- **Distributed caches** — Memcached clients, Redis Cluster. (Redis Cluster actually uses a close relative: every key hashes into one of 16,384 fixed *slots*, and a table assigns slots to nodes. Adding a node means handing it some slots — the same "many logical shards, few machines" idea as [pre-splitting](sharding.html).)
 - **Dynamo-family databases** — Cassandra, Riak, DynamoDB, ScyllaDB for partition assignment and replica placement.
-- **Load balancers** — session affinity that survives fleet changes.
+- **Load balancers** — session affinity (each user keeps going to the same server) that mostly survives servers being added or removed: only ~1/N of users get moved to a new server.
 - **CDNs** — mapping content to edge cache servers.
 - **Sharded application state** — WebSocket connection ownership, rate limiter counters.
 
@@ -129,11 +129,12 @@ For each key, compute a score against **every** node and pick the highest:
 
 ```diagram
    node = argmax over all nodes n of  hash(key, n)
+          ("argmax" = the node whose score is highest)
 ```
 
 **Advantages over the ring:**
-- No virtual nodes needed — distribution is uniform by construction.
-- Trivially supports weights.
+- No virtual nodes needed — every node competes for every key with an independent random-looking score, so each node wins about 1/N of the keys without any tuning.
+- Trivially supports weights — scale each node's score by its capacity, and a node with double weight wins about twice as many keys.
 - Gives you a natural ordered *preference list* (2nd highest = first replica, 3rd = second replica), which is exactly what replica placement wants.
 - Much simpler to implement and reason about; no ring state to keep in sync.
 
@@ -159,7 +160,7 @@ A third option worth knowing: a tiny algorithm that maps a key to one of N bucke
 | Known skew, need a load guarantee | Consistent hashing with bounded loads |
 | Need to relocate individual hot tenants | Directory-based ([sharding](sharding.html)) — not hashing at all |
 
-That last row is worth emphasizing in interviews: **hashing gives up control in exchange for statelessness.** When you need to move one specific noisy tenant to its own node, no hash function will do it — you want an explicit directory. Knowing when *not* to reach for consistent hashing is as valuable as knowing how it works.
+That last row is worth emphasizing in interviews: **hashing gives up control in exchange for statelessness.** A hash function needs no stored map — any client can compute where a key lives — but that also means the placement is decided by the math, not by you. When you need to move one specific noisy tenant to its own node, no hash function will do it — you want an explicit directory. Knowing when *not* to reach for consistent hashing is as valuable as knowing how it works.
 
 :::exercise Measure the imbalance
 1. 10 nodes, no virtual nodes, keys hashed uniformly. What is the expected ratio between the most- and least-loaded node? Why is it not close to 1?

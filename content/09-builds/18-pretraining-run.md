@@ -35,6 +35,9 @@ Before allocating anything, the compute budget and the model/data split.
    P = 200e9, D = 12e12:
      C = 6 × 200e9 × 12e12  =  1.44e25 FLOPs
 
+   MFU (model FLOPs utilisation) = the share of the GPUs'
+   peak maths speed actually spent on useful training work.
+
    4,000 GPUs at 1,000 TFLOP/s peak, 40% MFU:
      effective = 4,000 × 1e15 × 0.40  =  1.6e18 FLOP/s
 
@@ -70,6 +73,8 @@ The model is far too big for one GPU, so it must be split — and there are thre
 
 The rule that arranges them, from [model parallelism](../06-ai-infrastructure/model-parallelism.html): the more often something has to communicate, the faster the wire between the participants must be.
 
+One term you'll see below: an **all-reduce** is the group operation where every GPU contributes a piece of data, the pieces are combined (usually summed), and every GPU ends up with the combined result. It's how GPUs sharing a layer, or sharing training work, stay in agreement.
+
 ```diagram
    4,000 GPUs = 500 nodes × 8 GPUs
    NVLink within a node, InfiniBand across.
@@ -90,6 +95,8 @@ The rule that arranges them, from [model parallelism](../06-ai-infrastructure/mo
    optimizer state — cheap, no extra communication.
 ```
 
+**ZeRO-1** deals with the fact that the 50 data-parallel copies would each hold an identical copy of the optimiser's state. Instead, each copy keeps only 1/50th of it and is responsible for updating that slice. The gradient sync already happens every step, so this adds essentially no extra traffic.
+
 :::derive Checking the layout holds together
 ```
    MEMORY per GPU
@@ -99,6 +106,10 @@ The rule that arranges them, from [model parallelism](../06-ai-infrastructure/mo
      optimizer, ZeRO-1 over 50 ranks:
        1.875e9 × 12 / 50                =  0.45 GB
      activations w/ checkpointing       ≈ 25 GB
+       (activation checkpointing: keep only some
+        intermediate results, recompute the rest in the
+        backward pass — unrelated to the run checkpoints
+        in Phase 3)
      framework + fragmentation          ≈  8 GB
                                           ───────
      total                              ≈ 41 GB  ✓ fits 80 GB
@@ -109,6 +120,10 @@ The rule that arranges them, from [model parallelism](../06-ai-infrastructure/mo
      with 80 micro-batches, 10 stages:
        (10−1)/(80+10−1) = 10.1% idle
      interleaved 1F1B roughly halves it → ~5%
+       (1F1B: each stage alternates one forward and one
+        backward micro-batch; interleaved: each GPU holds
+        several smaller stages, so the pipeline fills and
+        drains faster)
 
    TENSOR-PARALLEL TRAFFIC (per forward pass)
      activation tensor per all-reduce:
@@ -148,6 +163,8 @@ The [training data pipeline](../06-ai-infrastructure/training-data-pipelines.htm
      to local disk on 500 nodes is not worth it
 ```
 
+A few of those terms: *decontaminated* means test questions from the benchmarks you'll evaluate on have been removed, so the model can't memorise the answers. *mmap-able* means a shard can be read straight from a file as if it were in memory, with no parsing step. *Annealing* is the planned final stretch of training, where the learning rate drops and the data mixture shifts toward the highest-quality sources. A *content-addressed* snapshot ID is computed from the data itself, so the same ID always means exactly the same bytes.
+
 **The data loader's resumability is a correctness requirement, not a convenience.** A resume that replays 30 minutes of data or skips it produces a model trained on a subtly wrong distribution, and nothing will tell you.
 
 ## Phase 3 — Checkpointing
@@ -174,6 +191,7 @@ A **checkpoint** is a full snapshot of the run, written to storage so a crash co
      copy: ~12 seconds.
 
    FAILURE RATE
+     MTBF = mean time between failures
      500 nodes, node MTBF ~50,000 h
      cluster MTBF = 50,000/500 = 100 hours
      → a failure roughly every 4 days
@@ -188,6 +206,8 @@ A **checkpoint** is a full snapshot of the run, written to storage so a crash co
 ```
 :::
 
+Young's formula balances two costs. Checkpoint too often and you lose time to the pauses themselves. Checkpoint too rarely and each failure throws away more work since the last save. The best interval is roughly √(2 × pause per checkpoint × time between failures); here 360,000 s is the 100-hour cluster MTBF.
+
 Tiered: a fast local-NVMe checkpoint every ~15 minutes for node-level faults, and a full durable checkpoint to object storage every ~50 minutes. Keep the last several object-storage checkpoints — you will need to roll back past a loss spike.
 
 ## Phase 4 — Automatic recovery
@@ -199,7 +219,7 @@ At a failure every four days, manual restart means someone paged fourteen times 
   "type": "steps",
   "caption": "Twelve minutes, unattended, at 3am. Any human step costs hours.",
   "steps": [
-    { "label": "Detect", "sub": "NCCL timeout · heartbeat loss · health probe", "accent": "#fb7185" },
+    { "label": "Detect", "sub": "NCCL (GPU comms library) timeout · heartbeat loss · health probe", "accent": "#fb7185" },
     { "label": "Isolate", "sub": "cordon the node, tag it for diagnosis", "accent": "#fbbf24" },
     { "label": "Replace", "sub": "pull from the 3% warm spare pool", "accent": "#a78bfa" },
     { "label": "Reform", "sub": "rebuild process groups, verify topology", "accent": "#38bdf8" },

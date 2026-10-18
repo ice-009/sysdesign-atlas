@@ -34,6 +34,8 @@ Browse a catalogue, press play, watch without buffering, resume where you left o
 
 **165 Tbps cannot come from your own servers.** At ~100 Gbps per machine that's 1,650 machines doing nothing but pushing bytes, from one location, with no locality. This is not a number you optimize your way around — it dictates that the CDN *is* the architecture and everything else exists to feed it.
 
+One term before the next numbers: a **rendition** is one encoded copy of a title at a particular resolution and bitrate (4K, 1080p, 720p, and so on). Each title is stored as several renditions so every device and connection gets one it can play.
+
 ```diagram
    CATALOGUE (small!)
      ~20,000 titles × 2h × ~4 GB/h source     = 160 TB of source
@@ -74,11 +76,11 @@ Runs once per title, offline, with no latency pressure.
         └─ 6. ARTIFACTS  thumbnails, preview sprites, subtitles
 ```
 
-**Chunk-level parallelism is the whole trick.** A 2-hour film encoded serially takes many hours; split into 500 chunks across 500 workers it takes minutes. Splitting must happen at keyframes so each chunk decodes independently.
+**Chunk-level parallelism is the whole trick.** A 2-hour film encoded serially takes many hours; split into 500 chunks across 500 workers it takes minutes. Splitting must happen at keyframes. Most video frames are stored as "what changed since the previous frame"; a *keyframe* is a complete picture that needs nothing before it. Starting each chunk on a keyframe means each chunk can be decoded and encoded on its own, by a different worker.
 
-**Every task is idempotent and retriable**, keyed on `(title_id, rendition, chunk_index)`. Workers run on preemptible instances that *will* die mid-job — designing for that is a large cost saving and exactly the kind of operational detail that reads as experience.
+**Every task is idempotent and retriable**, keyed on `(title_id, rendition, chunk_index)`. Workers run on preemptible instances — spare cloud machines sold at a steep discount, which the provider can take back at short notice. They *will* die mid-job; because any task can simply be retried, that doesn't matter, and designing for it is a large cost saving and exactly the kind of operational detail that reads as experience.
 
-**Per-title encoding** is the cost-conscious refinement worth naming: analyze each title's complexity and choose bitrates per title rather than applying a fixed ladder. An animated film needs far fewer bits than a grainy action sequence for the same perceived quality. This meaningfully cuts delivery bandwidth — which, at 165 Tbps, is the biggest line item you have.
+**Per-title encoding** is the cost-conscious refinement worth naming: analyze each title's complexity and choose bitrates per title rather than applying a fixed ladder (the same list of resolution-and-bitrate pairs used for every title). An animated film needs far fewer bits than a grainy action sequence for the same perceived quality. This meaningfully cuts delivery bandwidth — which, at 165 Tbps, is the biggest line item you have.
 
 ## Phase 2 — Adaptive bitrate
 
@@ -99,7 +101,7 @@ Why this design is so effective:
 - **Segments are static files.** Perfectly cacheable, no server-side session state. This is what makes 165 Tbps servable from cache.
 - **Adaptation is client-side.** The server does nothing — no negotiation, no per-viewer state.
 - **Bandwidth drops degrade quality rather than buffering.** A softer picture beats a spinner.
-- **Seeking is a byte-range request**, not a stream restart.
+- **Seeking is a byte-range request**, not a stream restart. Jumping to 1:05:00 just means asking the CDN for the bytes of the segment at that timestamp.
 
 **Segment length is a real tradeoff:** short (2s) adapts fast and starts quickly but multiplies request count; long (10s) is efficient and sluggish to adapt. ~4s is the usual compromise.
 

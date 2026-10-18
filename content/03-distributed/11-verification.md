@@ -16,7 +16,7 @@ unlocks: A defensible answer to "how do you know your replication protocol is ri
 
 ## Why ordinary testing fails here
 
-A distributed bug needs three things to line up: a specific interleaving of concurrent operations, a specific failure at a specific moment, and a specific piece of state. Your test suite explores maybe a dozen interleavings out of an astronomically large space, always on a healthy network, and always at the same speed.
+A distributed bug needs three things to line up: a specific interleaving of concurrent operations (the exact order in which steps from different nodes happen to run), a specific failure at a specific moment, and a specific piece of state. Your test suite explores maybe a dozen interleavings out of an astronomically large space, always on a healthy network, and always at the same speed.
 
 :::derive The size of the space you aren't testing
 ```
@@ -39,7 +39,7 @@ So "we have integration tests" is not a claim about correctness. Three technique
 
 **Model checking** means describing your protocol in a small formal language, stating the rules that must never be broken, and letting a tool mechanically try *every* state the system can reach — every interleaving, every crash point — looking for one where a rule breaks. Where testing samples the space, this exhausts it.
 
-TLA+ is the dominant tool. You describe the system as a state machine — variables, an initial state, and the transitions allowed — then assert invariants and temporal properties.
+TLA+ is the dominant tool. You describe the system as a state machine — variables, an initial state, and the transitions allowed — then assert invariants and temporal properties. An *invariant* must hold in every single state ("never two leaders in the same term"). A *temporal property* is about how things unfold over time ("every request is eventually answered").
 
 ```diagram
    A specification has three parts:
@@ -91,7 +91,7 @@ Jepsen takes the opposite approach: run the real database on a real cluster, ham
 }
 ```
 
-The checker (Knossos/Elle) searches for *any* valid sequential ordering consistent with the observed history and the claimed model. If none exists, the system violated its own guarantee, and Jepsen prints the specific operations that cannot be reconciled.
+The checker (Knossos/Elle) searches for *any* one-at-a-time ordering of the operations that fits both the recorded start/finish times and the claimed model. Example: client 1's write of `x=5` finished before client 2's read started, yet the read returned the old value. No one-at-a-time order of a linearizable store can produce that. If no valid ordering exists, the system violated its own guarantee, and Jepsen prints the specific operations that cannot be reconciled.
 
 **Failure classes it reliably finds:**
 
@@ -102,7 +102,7 @@ The checker (Knossos/Elle) searches for *any* valid sequential ordering consiste
 | Dirty read | A read saw an uncommitted, later-aborted write |
 | Split-brain | Two nodes both believed they were leader and both accepted writes |
 | Non-monotonic reads | A client saw a value, then saw an older one |
-| Phantom / G2 cycles | Serializability violated despite the claimed isolation level |
+| Phantom / G2 cycles | Transactions interfered in a way no one-at-a-time order could explain, despite a claimed "serializable" isolation level |
 
 **The recurring lesson from Jepsen reports** is not that databases are badly built. It's that (a) documentation routinely overstates guarantees, (b) *default* configurations are frequently weaker than the marketed level, and (c) the interesting bugs appear during **recovery**, not during the partition — when a healed node rejoins and reconciles.
 
@@ -142,7 +142,7 @@ The two properties that matter:
 
 **Speed.** Because there is no real waiting, simulated time advances as fast as the CPU can compute. A day of cluster operation with hundreds of failures can run in under a minute. You run millions of randomised scenarios overnight.
 
-**Reproducibility.** A failure is a seed. Hand the seed to a colleague and they get a byte-identical failure. You can attach a debugger and step through the exact interleaving that broke it. Compare this to the usual distributed-systems debugging experience: a heisenbug that appeared once in staging three weeks ago.
+**Reproducibility.** A failure is a seed. Hand the seed to a colleague and they get a byte-identical failure. You can attach a debugger and step through the exact interleaving that broke it. Compare this to the usual distributed-systems debugging experience: a heisenbug (a bug that vanishes or changes when you try to observe it, because adding logging or a debugger changes the timing) that appeared once in staging three weeks ago.
 
 FoundationDB is the canonical example — they built the simulator *before* the database, and credit it as the reason FoundationDB survived Jepsen without a single violation found. TigerBeetle, Antithesis, and several newer systems use the same approach.
 

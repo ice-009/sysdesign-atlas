@@ -14,7 +14,7 @@ prereqs: [back-of-envelope, caching, unique-id-generation]
 :::
 
 :::interview Why this question
-It's often the warm-up, and it's a filter. The design is easy; what's scored is whether you *drive*. Candidates who spend 30 minutes here have failed to recognize a simple problem. Aim to have a working design in 10 minutes, then go deep on one thing — ID generation or the read path.
+It's often the warm-up, and it's a filter. The design is easy; what's scored is whether you *drive* — whether you lead the conversation yourself instead of waiting to be asked each next question. Candidates who spend 30 minutes here have failed to recognize a simple problem. Aim to have a working design in 10 minutes, then go deep on one thing — ID generation or the read path.
 :::
 
 ## 1. Requirements
@@ -105,14 +105,14 @@ Four approaches. **Compare them; don't just pick one.**
 First, the encoding everything below uses: **base62** just means writing a number using all ten digits plus both cases of the alphabet — 62 symbols instead of 10 — so a big number becomes a short string like `bQ7kx2M`.
 
 **A. Hash and truncate.** Run the URL through a hash function, encode the result in base62, keep 7 characters.
-*Problem:* two different URLs producing the same short code (a **collision**) becomes likely far sooner than the size of the keyspace suggests — the same counter-intuitive maths as the birthday paradox, where 23 people already give even odds of a shared birthday. You need a read-before-write on every insert, and a retry loop. Also makes identical URLs collide deliberately, which may or may not be wanted.
+*Problem:* two different URLs producing the same short code (a **collision**) becomes likely far sooner than the size of the keyspace suggests — the same counter-intuitive maths as the birthday paradox, where 23 people already give even odds of a shared birthday. So before every insert you have to read the database to check the code isn't already taken, and retry with a different code if it is. Hashing also means the same long URL always produces the same short code, so two users shortening the same link get one shared code — which may or may not be what you want.
 
 **B. Counter + base62.** A global counter, base62-encoded.
 *Problems:* sequential codes are enumerable (anyone can walk `aaaaaab`, `aaaaaac` and read every link ever created — a genuine privacy leak), and a single counter is a coordination bottleneck.
 
 **C. Counter with range allocation (recommended).** A coordination service hands out **blocks** (e.g. "you own 1,000,000–1,999,999"). Each application server allocates locally with zero coordination and requests a new block when low.
 
-Then fix the guessability: don't turn the counter straight into a code. **Scramble it first** with a cipher that maps each number in the range to exactly one other number in the same range. Because that mapping is one-to-one, two counters can never produce the same code — collisions are impossible by construction, with no check needed before writing — yet consecutive counters produce codes that look nothing alike.
+Then fix the guessability: don't turn the counter straight into a code. **Scramble it first** with a **format-preserving encryption (FPE)** — a cipher that maps each number in the range to exactly one other number in the same range. Because that mapping is one-to-one, two counters can never produce the same code — collisions are impossible by construction, with no check needed before writing — yet consecutive counters produce codes that look nothing alike.
 
 ```diagram
    counter 1,000,001 ──► FPE(key, n) ──► 2,847,193,554 ──► "bQ7kx2M"
@@ -120,7 +120,7 @@ Then fix the guessability: don't turn the counter straight into a code. **Scramb
    ✓ no collisions ever   ✓ not enumerable   ✓ no coordination per write
 ```
 
-**D. Pre-generated key pool.** A background job generates random unused codes into a "available" table; servers claim batches. Simple, unguessable, and needs a generator plus a claim protocol.
+**D. Pre-generated key pool.** A background job generates random unused codes into an "available" table; servers claim batches. Simple and unguessable, but you now run two extra pieces: the generator job, and a claim step that guarantees two servers can never grab the same batch.
 
 :::interview How to present this
 "The naive answer is hashing, but truncation makes collisions likely well before the keyspace is exhausted, so every write needs a check-and-retry. A counter avoids collisions entirely but is enumerable and needs coordination. I'd use range-allocated counters — so each server allocates locally — and pass the counter through a format-preserving encryption before base62-encoding it. That keeps the bijection, so collisions are impossible by construction, while making codes unguessable."
@@ -168,9 +168,13 @@ At 300K peak QPS with a 500-byte value, the hot working set is tiny.
    At a 99% hit rate the DB sees 3,000 QPS instead of 300,000.
 ```
 
-Use **LRU** with a long TTL. Access is heavily skewed — a link shared on a popular account gets millions of hits in an hour, then nothing. That's ideal cache behaviour.
+Use **LRU** (least recently used: when the cache is full, evict the entry nobody has asked for in the longest time) with a long TTL. Access is heavily skewed — a link shared on a popular account gets millions of hits in an hour, then nothing. That's ideal cache behaviour.
 
-**Guard the failure modes** ([caching](../02-building-blocks/caching.html)): TTL jitter to prevent avalanche; **cache negative lookups** briefly, because random 7-character probes are the obvious attack and each one would otherwise be a database query ([cache penetration](../02-building-blocks/bloom-filters.html)); and a circuit breaker so a cold cache can't take the database down.
+**Guard the failure modes** ([caching](../02-building-blocks/caching.html)):
+
+- **TTL jitter** — add a small random amount to each expiry time, so thousands of keys cached at the same moment don't all expire at the same moment and hit the database together (an **avalanche**).
+- **Cache negative lookups** briefly — remember "this code doesn't exist" too. Random 7-character probes are the obvious attack, and without this each one would go straight to the database ([cache penetration](../02-building-blocks/bloom-filters.html)).
+- **A circuit breaker** — if the database starts failing or slowing, stop sending it traffic for a moment instead of piling on. Otherwise a cold (empty) cache, say after a restart, sends all 300K QPS to the database at once and takes it down.
 
 ### Scaling reads further
 
@@ -184,7 +188,7 @@ Must be globally unique, so this *does* need a uniqueness check — but the chec
 
 ### Expiration and deletion
 
-A `expires_at` column plus lazy deletion: check on read, and run a background job to reclaim. Don't scan the whole table — index on `expires_at` or partition by expiry month so cleanup is a partition drop.
+A `expires_at` column plus lazy deletion: check on read, and run a background job to reclaim. Don't scan the whole table — index on `expires_at`, or partition by expiry month so cleanup is a partition drop (deleting one month's whole partition in a single cheap operation instead of row by row).
 
 ### Analytics
 
@@ -201,7 +205,7 @@ Never write to a counter on the redirect path — a viral link would create a si
 
 **Common follow-ups and the one-line answers:**
 
-- *"How do you handle a viral link?"* — it's a cache hit by definition, and the CDN absorbs it. Hot-key risk is on the cache node; replicate that key or promote to local cache.
+- *"How do you handle a viral link?"* — it's a cache hit by definition, and the CDN absorbs it. The remaining risk is a **hot key**: every request for that one link lands on the single Redis node that holds it. Fix it by copying that key to several nodes, or by caching it in each read server's own memory (a local cache) so most requests never reach Redis.
 - *"How do you stop malicious URLs?"* — asynchronous scanning against a reputation service, plus the ability to disable a code (which is why 302 over 301 matters).
 - *"Multi-region?"* — links are immutable once created, so replicate the table asynchronously everywhere and serve reads locally. Creation can route to a home region. Immutability makes this one of the easiest systems to distribute globally — worth pointing out.
 - *"Can you make it cheaper?"* — 301 redirects push traffic to browsers entirely, at the cost of analytics and revocability.

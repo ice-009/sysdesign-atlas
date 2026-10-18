@@ -132,9 +132,9 @@ Deletion marks a character as a **tombstone** rather than removing it, so a conc
 **Advantages:** no central server required (peer-to-peer capable), correct by construction (much easier to prove and test), and offline editing merges naturally — which is a genuine product capability, not just an implementation detail.
 
 **Costs, all real:**
-- **Per-character metadata.** Each character carries an identifier, which can be several times the size of the character itself. Modern implementations (Yjs, Automerge) mitigate this heavily by run-length encoding contiguous ranges from the same author.
+- **Per-character metadata.** Each character carries an identifier, which can be several times the size of the character itself. Modern implementations (Yjs, Automerge) mitigate this heavily with run-length encoding: when one author types a run of characters in a row, their identifiers are consecutive, so the whole run is stored as one entry ("author A, ids 100–147") instead of 48 separate ones.
 - **Tombstones accumulate.** A document edited for years carries every deleted character. Garbage collection requires knowing all replicas have seen the deletion — which needs coordination, the very thing CRDTs avoid.
-- **Convergence ≠ intent.** Two users editing the same word converge to a consistent result that may be nonsense. CRDTs guarantee agreement, not sensibility.
+- **Convergence ≠ intent.** Two users editing the same word converge to a consistent result that may be nonsense. If Alice and Bob both fix the typo "teh" at the same moment — each deleting it and typing "the" — every client agrees on the result, but the result is "thethe". CRDTs guarantee agreement, not sensibility.
 
 ## 6. Choosing — the answer to give
 
@@ -146,7 +146,7 @@ For a server-mediated product where I control the ordering point, I'd lean towar
 Naming the *decision criterion* — offline/P2P requirement — rather than declaring one universally better is what makes this a strong answer.
 :::
 
-There's also a pragmatic third option worth mentioning: since a server is present anyway, it can simply **assign a total order** to incoming operations and rebroadcast. Clients apply operations in server order, using a small amount of local transformation for optimistic display. This is simpler than full OT and adequate for many products.
+There's also a pragmatic third option worth mentioning: since a server is present anyway, it can simply **assign a total order** to incoming operations and rebroadcast. Clients apply operations in server order. The only transformation left is local: a client shows its own edits immediately, before the server has ordered them, so when the server's ordered stream arrives it must adjust those not-yet-confirmed edits to sit correctly after the ones the server placed first. This is simpler than full OT and adequate for many products.
 
 Recent research has narrowed the gap between the two. **Eg-walker** (Gentle & Kleppmann, EuroSys 2025) stores only the plain operation history, as OT does, and builds CRDT state temporarily only while merging concurrent branches — so everyday memory use is close to OT's, while offline merges keep CRDT-style correctness. **Fugue** (Weidner & Kleppmann, 2023) fixes a classic CRDT anomaly where two people typing at the same spot get their words interleaved character by character.
 
@@ -170,7 +170,7 @@ Recent research has narrowed the gap between the two. **Eg-walker** (Gentle & Kl
                           └────────────────────┘
 ```
 
-**One server owns each document.** This is the key architectural decision: routing all edits for a document to a single process gives you a natural serialization point, so ordering is trivial and no distributed coordination is needed. Route by `hash(doc_id)` — the same [partitioned ownership](../03-distributed/leader-election.html) pattern that avoids global leader election.
+**One server owns each document.** This is the key architectural decision: routing all edits for a document to a single process gives you a natural serialization point — one place where all edits are put into a single sequence, one after another — so ordering is trivial and no distributed coordination is needed. Route by `hash(doc_id)` — the same [partitioned ownership](../03-distributed/leader-election.html) pattern that avoids global leader election.
 
 **Local-first application:** the client applies its own edit **immediately** to local state (so typing feels instant), sends it to the server, and reconciles when the authoritative order comes back. Never wait for a server round trip before showing the user their own keystroke.
 
@@ -187,7 +187,7 @@ Recent research has narrowed the gap between the two. **Eg-walker** (Gentle & Kl
        the ops since, instead of replaying from creation
 ```
 
-This is [event sourcing](../02-building-blocks/pub-sub.html) applied to a document, with snapshots for the reason event sourcing always needs them: replay time grows without bound otherwise.
+This is [event sourcing](../02-building-blocks/pub-sub.html) applied to a document: the log of changes is the real record, and the current document is just what you get by replaying it. Snapshots are needed for the reason event sourcing always needs them — without them, opening a years-old document would mean replaying millions of operations from the start.
 
 **Compaction:** old operations can be collapsed into snapshots and archived once no client needs them for history. Keep enough for the version-history feature the product promises.
 
@@ -207,7 +207,7 @@ This is a good example of data whose correct durability is *zero*, and saying so
 |---|---|
 | Client disconnects mid-edit | Buffer operations locally; on reconnect, send the buffer with the last-known server sequence and receive missed ops. This is why op logs matter. |
 | Document server dies | Another node takes ownership and rebuilds from the last snapshot plus the op log. Brief interruption; **no data loss because ops were persisted before acknowledgment**. |
-| Two servers own the same document | Split brain — divergent histories. Prevent with [fencing tokens](../02-building-blocks/distributed-locks.html) on the persistence layer, so the stale owner's writes are rejected. |
+| Two servers own the same document | Split brain — divergent histories. Prevent with [fencing tokens](../02-building-blocks/distributed-locks.html): each new owner gets a higher ownership number, every write to storage carries it, and storage rejects any write with a lower number than one it has already seen — so the stale owner's writes are refused. |
 | Very large document | Split into sections with independent op streams; load lazily. Editing page 90 shouldn't require the whole document in memory. |
 | Slow client | Bound its outbound queue; if it falls too far behind, force a full resync from a snapshot rather than buffering unbounded ops. |
 

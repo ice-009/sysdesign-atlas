@@ -108,7 +108,9 @@ So instead of one long transaction, use two short ones with a *hold* in between.
 ```
 
 :::goat Why the TTL is the elegant part
-"The hold expiry *is* the compensating transaction. If payment fails, times out, or the user closes the tab, I don't need a saga, a coordinator, or a rollback path — the seat simply becomes available again when the TTL passes. That removes an entire class of distributed-transaction complexity by modeling the intermediate state explicitly in the domain."
+"The hold expiry *is* the compensating transaction — the step that undoes a half-finished operation. If payment fails, times out, or the user closes the tab, I don't need a saga, a coordinator, or a rollback path — the seat simply becomes available again when the TTL passes. That removes an entire class of distributed-transaction complexity by modeling the intermediate state explicitly in the domain."
+
+(A **saga** is the usual alternative: a chain of steps where each has a matching "undo" step that you must explicitly trigger if a later step fails. The TTL makes the undo happen by itself.)
 
 This is the reserve-with-TTL pattern from [Distributed Transactions](../03-distributed/distributed-transactions.html), and it's the single best idea in this design.
 :::
@@ -129,14 +131,14 @@ WHERE seat_id = :s AND status='AVAILABLE';
 -- 0 rows affected → someone else won. No lock needed.
 ```
 
-This is optimistic concurrency, and it's cheaper than pessimistic locking under contention because nothing blocks.
+This is **optimistic concurrency**: don't lock anything up front, just attempt the change and detect afterwards whether someone beat you to it. **Pessimistic locking** (`FOR UPDATE`) assumes conflict and makes everyone wait in line first. Under contention the optimistic version is cheaper because nothing blocks — the losers find out instantly from "0 rows affected" instead of queuing behind the winner.
 
 **Layer 3 — a uniqueness constraint** on `(event_id, seat_id)` in the bookings table. Even if every other layer had a bug, the database physically cannot record two bookings for one seat. **This is the safety net that makes the invariant true rather than merely likely** — and proposing it shows you think in terms of guarantees rather than code paths.
 
-**What NOT to do:** a [distributed lock](../02-building-blocks/distributed-locks.html) in Redis. As covered there, a lock can't guarantee mutual exclusion under GC pauses or partitions. When the data is already in one database, a transaction is both simpler and strictly safer. Explicitly rejecting the Redis lock is a good move.
+**What NOT to do:** a [distributed lock](../02-building-blocks/distributed-locks.html) in Redis. As covered there, a lock can't guarantee mutual exclusion under GC pauses or partitions. For example: a server takes the lock, then freezes for a few seconds in a garbage-collection pause; the lock times out and a second server takes it; the first server wakes, still believing it holds the lock, and both book the same seat. When the data is already in one database, a transaction is both simpler and strictly safer. Explicitly rejecting the Redis lock is a good move.
 
 :::trap The isolation level trap
-Under the default Read Committed isolation, checking availability and then updating in two statements is a lost-update race. Either use a single conditional `UPDATE` (which is atomic on its own), or `SELECT ... FOR UPDATE`, or run the transaction at Serializable. Saying "the default isolation level won't protect this" is a genuine [isolation](../04-data/transactions-isolation.html) depth signal.
+Under the default Read Committed isolation, checking availability and then updating in two statements is a lost-update race: two transactions both run the `SELECT`, both see the seat as `AVAILABLE`, and both then run their `UPDATE` — the second overwrites the first, and two people believe they hold the seat. Either use a single conditional `UPDATE` (which is atomic on its own), or `SELECT ... FOR UPDATE`, or run the transaction at Serializable. Saying "the default isolation level won't protect this" is a genuine [isolation](../04-data/transactions-isolation.html) depth signal.
 :::
 
 ## 6. Deep dive — surviving the on-sale burst
@@ -201,12 +203,12 @@ It also solves **fairness**: admission is by arrival order (with a randomized dr
 |---|---|
 | Payment provider slow/down | Holds expire naturally; seats return. User sees a clear failure. **No inventory is lost** — the TTL guarantees it. |
 | Payment succeeds, confirm fails | The dangerous case. Payment taken, no ticket. Requires **forward recovery**: retry confirmation from a durable record, and reconcile. Never leave money taken with nothing delivered. |
-| Database primary fails | Booking stops (correctly — better than double-selling). Failover to a synchronous replica; RPO must be zero here. |
+| Database primary fails | Booking stops (correctly — better than double-selling). Failover to a synchronous replica; RPO (recovery point objective — how much recently written data you can afford to lose in a failover) must be zero here, or a confirmed booking could vanish and its seat be sold again. |
 | Expiry job down | Seats stay held past their TTL. Mitigated by checking `held_until` in queries so expiry is logical, not dependent on the job. |
 | Cache stale | Users see seats that are gone; the hold attempt fails cleanly with "seat no longer available." Acceptable and expected. |
 
 **Follow-ups:**
-- *"General admission instead of assigned seats?"* — becomes a counter decrement, which is far easier: an atomic decrement with a floor, or pre-sharded counters (10 buckets of 5,000 each) to avoid a single hot row.
+- *"General admission instead of assigned seats?"* — becomes a counter decrement, which is far easier: an atomic decrement with a floor ("subtract 1 only if the count is above 0", as one operation, so it can never go negative), or pre-sharded counters (10 buckets of 5,000 each) to avoid a single hot row.
 - *"Adjacent seats for a group?"* — the seat-selection algorithm must find contiguous blocks; hold them atomically in one transaction. Also introduces a packing problem (don't strand single seats).
 - *"Multi-region?"* — **don't distribute the booking core.** Pin each event's inventory to one region — it's a natural [home-region partition](../03-distributed/multi-region.html). Browse traffic can be served globally from caches.
 - *"How do you test the on-sale?"* — load test at 10× expected, with a game day. And note the part that is easy to forget: the *waiting room* must be load-tested too, since it is now the component absorbing the full burst.

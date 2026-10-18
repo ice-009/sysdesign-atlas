@@ -73,7 +73,7 @@ Lowest latency (no proxy hop), no extra tier to operate. Costs: every client nee
    app ──► proxy ──► node 7          two hops
 ```
 
-Clients stay dumb, topology lives in one place, and you can add features (connection pooling, request coalescing, multi-get splitting). Costs an extra hop (~0.3 ms — significant when your budget is 1 ms) and a tier to scale and keep available.
+Clients stay dumb, topology lives in one place, and you can add features: connection pooling (many app connections share a few connections to each node), request coalescing (identical requests in flight at once become one fetch), and multi-get splitting (one "get these 50 keys" request is broken up and sent to the right nodes). Costs an extra hop (~0.3 ms — significant when your budget is 1 ms) and a tier to scale and keep available.
 
 **Server-side redirect.** The client contacts any node; if it's the wrong one, that node replies with a redirect. Redis Cluster's `MOVED` response works this way. Self-healing topology knowledge, at the cost of an occasional extra round trip.
 
@@ -97,13 +97,13 @@ Clients stay dumb, topology lives in one place, and you can add features (connec
 1. Even distribution despite random ring placement.
 2. **On failure, the dead node's keys spread across many successors** rather than landing entirely on one, which would overload it and potentially cascade.
 
-**Alternatively, rendezvous hashing** — for a cluster of a few dozen nodes it's simpler (no virtual node tuning), distributes uniformly by construction, and gives you an ordered preference list for replica placement for free. At 24 nodes, its O(N) lookup is negligible. Proposing it as the better fit here is a legitimate and well-informed opinion.
+**Alternatively, rendezvous hashing** — for each key, compute a score for every node (a hash of key + node name) and pick the highest-scoring node. For a cluster of a few dozen nodes it's simpler (no virtual node tuning), distributes uniformly by construction, and gives you an ordered preference list for replica placement for free. At 24 nodes, its O(N) lookup is negligible. Proposing it as the better fit here is a legitimate and well-informed opinion.
 
 ## 5. Eviction and memory management
 
-**Eviction policy:** LRU by default — it matches temporal locality. Note its weakness: a large scan (a batch job reading everything once) flushes the hot set. **LFU with decay** resists this and is worth mentioning; modern in-process caches use adaptive policies like W-TinyLFU.
+**Eviction policy:** LRU (least recently used) by default — it matches temporal locality, the tendency for something just used to be used again soon. Note its weakness: a large scan (a batch job reading everything once) touches millions of keys exactly once, making them all "recent" and pushing out the keys that are genuinely popular. **LFU with decay** (least *frequently* used, with old counts fading over time) resists this, because one read doesn't make a key look popular, and is worth mentioning; modern in-process caches use adaptive policies like W-TinyLFU that blend both ideas.
 
-**Approximate LRU is the practical implementation.** True LRU requires updating a linked list on every access, which means a lock and cache-line contention on every read. Instead, sample K random keys and evict the least-recently-used among them:
+**Approximate LRU is the practical implementation.** True LRU keeps every key in a list ordered by last use, and moves a key to the front on every access. That turns every *read* into a *write* to a shared structure, which needs a lock — so threads serving reads in parallel queue up for it, and CPU cores keep stealing the same bit of memory from each other (cache-line contention). Instead, sample K random keys and evict the least-recently-used among them:
 
 ```diagram
    Sample 5 keys → evict the oldest of those.
@@ -115,7 +115,7 @@ Explaining *why* approximate LRU exists (lock contention on the hot path) rather
 
 **Expiry** is lazy plus active: check TTL on read (lazy — free), and run a background sampler that expires a fraction of keys per cycle (active — bounds memory growth from keys never read again). Purely lazy expiry means expired-but-unread keys occupy memory forever.
 
-**Memory allocation** uses slab allocation (fixed-size classes) to avoid fragmentation. The cost is internal waste — a 1.1 KB value in a 2 KB slab wastes 900 bytes. Worth knowing that "we have 64 GB but can only store 50 GB of values" is normal.
+**Memory allocation** uses slab allocation to avoid fragmentation: memory is pre-divided into chunks of a few fixed sizes (say 1 KB, 2 KB, 4 KB…), and each value goes into the smallest chunk it fits. Freed chunks are reused by the next value of that size, so memory never ends up as a mess of odd-sized gaps. The cost is internal waste — a 1.1 KB value in a 2 KB slab wastes 900 bytes. Worth knowing that "we have 64 GB but can only store 50 GB of values" is normal.
 
 ## 6. Deep dive — the hot key problem
 
@@ -137,9 +137,9 @@ A celebrity's profile, a flash-sale product, a global config value — these are
 
 **2. Client-side (local) cache** for the very hottest keys. A tiny in-process cache with a short TTL absorbs most reads with **zero** network calls. Extremely effective, and the cost is bounded staleness (up to the local TTL) that you must accept explicitly.
 
-**3. Request coalescing** so a miss on a hot key doesn't produce a thousand simultaneous origin fetches ([cache stampede](../02-building-blocks/caching.html)).
+**3. Request coalescing** so a miss on a hot key doesn't produce a thousand simultaneous origin fetches ([cache stampede](../02-building-blocks/caching.html)): the first request to miss fetches from the database, and every other request for that key waits for that one fetch instead of making its own.
 
-**Detection is a prerequisite** for all of these: track per-key request rates with a [count-min sketch](../02-building-blocks/bloom-filters.html) — exact per-key counters for millions of keys would cost more than the cache. Then promote detected hot keys to local caching automatically.
+**Detection is a prerequisite** for all of these: track per-key request rates with a [count-min sketch](../02-building-blocks/bloom-filters.html) — a small fixed-size table of counters that estimates how often each key is seen (it can overcount slightly, never undercount). Exact per-key counters for millions of keys would cost more than the cache. Then promote detected hot keys to local caching automatically.
 
 :::goat Say this unprompted
 "Consistent hashing solves key distribution, not load distribution. If one key gets 40% of traffic, the ring doesn't help at all — that node saturates. I'd detect hot keys with a count-min sketch on the client side and handle them two ways: replicate the key across several nodes with a suffix, and add a small local in-process cache with a one-second TTL for the very hottest ones. The local cache costs a bounded amount of staleness and removes essentially all network traffic for those keys."
@@ -215,6 +215,6 @@ A: An empty cache sends 100% of reads to the database, which falls over again on
 
 - A cache is sized by memory; losing it must cost speed, never correctness.
 - Client-side routing with consistent hashing or rendezvous hashing.
-- Approximate LRU and lazy-plus-active expiry keep the hot path cheap.
+- Approximate LRU and lazy-plus-active expiry keep each read cheap — no locks or extra bookkeeping per request.
 - Consistent hashing spreads keys, not load: detect and replicate hot keys.
 - Replicate only if the origin can't take the misses; ramp up after cold starts.

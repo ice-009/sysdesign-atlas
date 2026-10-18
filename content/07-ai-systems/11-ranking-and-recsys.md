@@ -16,7 +16,7 @@ unlocks: The architecture behind every feed, search result page, and "recommende
 
 ## The constraint that shapes everything
 
-Score 100 million items for one user in 100 milliseconds. A good ranking model takes ~1 ms per item. The arithmetic doesn't work — by five orders of magnitude.
+Score 100 million items for one user in 100 milliseconds. A good ranking model takes ~1 ms per item. The arithmetic doesn't work — by six orders of magnitude.
 
 So you don't score everything. You build a funnel, where each stage is cheaper per item and handles more items than the next.
 
@@ -86,7 +86,7 @@ Real systems run several retrievers in parallel and merge, because each has diff
      · retrieval is then a nearest-neighbour lookup
 ```
 
-The towers are trained with in-batch negatives — the same contrastive setup as [embeddings](../05-ai-foundations/embeddings.html), with users and items in place of queries and passages.
+The towers are trained with **in-batch negatives**: for each user in a training batch, the item they actually engaged with is the positive example, and the other users' items in the same batch serve as negatives the model must score lower. It's the same contrastive setup as [embeddings](../05-ai-foundations/embeddings.html), with users and items in place of queries and passages.
 
 The cost of that separation is the same as with bi-encoders in retrieval: the model never sees user and item together, so it cannot learn interactions between them. That's what ranking is for.
 
@@ -132,7 +132,7 @@ The industry pattern is consistent: teams that optimise a single engagement metr
 
 - **Weight toward deep engagement** — completion, dwell, return visits — over the click.
 - **Include explicit negative signals** — hides, reports, "not interested" — with meaningful weight.
-- **Measure long-term outcomes** in holdout groups: retention at 30 days, not sessions today.
+- **Measure long-term outcomes** in holdout groups — a small slice of users kept on the old system for comparison: retention at 30 days, not sessions today.
 - **Constrain rather than optimise**: cap the share of low-quality content regardless of its predicted CTR.
 
 The general point transfers beyond recommendations: **the metric you optimise becomes the product you have**, so choose it as a product decision with the same care as any other.
@@ -140,13 +140,16 @@ The general point transfers beyond recommendations: **the metric you optimise be
 
 ## Re-ranking
 
-The top 100 are individually good. That doesn't make a good *slate*.
+The top 100 are individually good. That doesn't make a good *slate* — the set of items shown together on one screen.
 
-**Diversity.** Ten near-identical items is a worse experience than eight good ones plus two different ones, even though the greedy ranking says otherwise. Maximal Marginal Relevance is the standard tool: `score = λ·relevance − (1−λ)·max_similarity_to_already_selected`.
+**Diversity.** Ten near-identical items is a worse experience than eight good ones plus two different ones, even though the greedy ranking says otherwise. Maximal Marginal Relevance is the standard tool: `score = λ·relevance − (1−λ)·max_similarity_to_already_selected`. Items are picked one at a time, and each candidate is penalised for resembling anything already picked; λ sets the balance between relevance and variety.
 
 **Business rules.** Sponsored placement, freshness quotas, creator diversity limits, regulatory constraints, and content policy — none of which the ranking model knows about.
 
-**Position effects.** Users click position 1 far more than position 5 regardless of relevance. Training on click data therefore teaches the model that whatever was shown first is good — a feedback loop. Fixes: include position as a training feature and set it to a constant at serving time, or use inverse-propensity weighting.
+**Position effects.** Users click position 1 far more than position 5 regardless of relevance. Training on click data therefore teaches the model that whatever was shown first is good — a feedback loop. Two fixes:
+
+- **Position as a feature.** Include position as a training feature, so the model learns how much of each click was due to position alone. At serving time, set it to the same constant for every item, so they're compared on relevance alone.
+- **Inverse-propensity weighting.** Weight each training click by how unlikely the item was to be seen in its slot — a click at position 8, where few people look, counts for more than a click at position 1.
 
 **Whole-slate optimisation.** Rather than picking the top 10 independently, score the *set*. Expensive and better, and mostly used where the slate is small and valuable.
 
@@ -158,7 +161,7 @@ The top 100 are individually good. That doesn't make a good *slate*.
 | **New item** | Content-based features; a deliberate exploration budget; borrow signal from similar items |
 | **New system** | Content-based only until you have interaction data; consider importing a public dataset for bootstrapping |
 
-**Exploration is mandatory, and it costs.** A system that only shows what it already believes is good never learns whether anything else was better, and its data narrows. Allocate a percentage of impressions to exploration — epsilon-greedy is fine, Thompson sampling is better — and treat the cost as the price of not degrading over time. The [feedback loop](ml-platform.html) hazard is the same one classical ML systems face, here at much higher volume.
+**Exploration is mandatory, and it costs.** A system that only shows what it already believes is good never learns whether anything else was better, and its data narrows. Allocate a percentage of impressions to exploration — epsilon-greedy (show a random item some fixed small fraction of the time) is fine; Thompson sampling (show items in proportion to how likely they are to be the best, given how uncertain you still are about them) is better — and treat the cost as the price of not degrading over time. The [feedback loop](ml-platform.html) hazard is the same one classical ML systems face, here at much higher volume.
 
 ## Generative recommenders
 

@@ -19,12 +19,12 @@ Ordering events by wall-clock time seems obvious and is quietly wrong.
 
 **Clock skew** — two servers simply disagree about what time it is. Machines correct themselves against time servers over the network (NTP, the Network Time Protocol), which typically holds them within a few milliseconds of each other on a good network, and tens to hundreds of milliseconds on a bad one. That's an eternity — thousands of operations can occur inside the uncertainty window.
 
-**Clocks jump.** NTP corrections can step the clock *backwards*. A VM migration or a leap second adjustment can produce discontinuities. Code that assumes monotonically increasing time breaks in ways that are extremely hard to debug.
+**Clocks jump.** NTP corrections can step the clock *backwards*. A VM migration or a leap second adjustment can make the clock suddenly jump forwards or backwards. Code that assumes time only ever moves forwards breaks in ways that are extremely hard to debug.
 
 **The consequence — last-write-wins silently loses data:**
 
 ```diagram
-   Server A (clock 3s fast)   Server B (correct clock)
+   Server A (clock 3ms fast)  Server B (correct clock)
    t=10.003  write X=1        t=10.001  write X=2
              (real: 10.000)             (real: 10.001)
 
@@ -66,7 +66,7 @@ A counter per process, with one rule for messages:
 
 **The crucial limitation:** it only works in one direction. If A caused B, A's number is smaller — but a smaller number does *not* prove causation. The two events may have been entirely unrelated and simply counted differently. So a Lamport clock can put everything in *an* order that never contradicts cause and effect, but it cannot tell you which pairs were genuinely simultaneous — which is exactly where conflicts hide.
 
-Useful for producing a deterministic tiebreak ordering everyone agrees on (append the process ID to break ties). Not useful for conflict detection.
+Useful when every node needs to sort events into the *same* order without talking to each other — for example, to decide which of two writes wins, identically on every replica. Equal counters are broken by appending the process ID, so (5, node-A) comes before (5, node-B). Not useful for conflict detection.
 
 ## Vector clocks
 
@@ -86,9 +86,9 @@ One counter per node, carried as a vector.
 
 **Comparison rule:** V1 → V2 if every element of V1 ≤ the corresponding element of V2 **and** at least one is strictly less. If neither dominates, the events are concurrent — a genuine conflict that the application (or a [CRDT](crdts.html)) must resolve.
 
-This is what lets Dynamo-style stores return **siblings** instead of silently picking a winner: the vector clock proves the two versions are concurrent rather than sequential.
+This is what lets Dynamo-style stores return **siblings** — both conflicting versions, handed back to the application to merge — instead of silently picking a winner. The vector clock proves the two versions are concurrent rather than one overwriting the other.
 
-**Cost:** the vector grows with the number of nodes that have ever written. In a system with many clients this becomes unwieldy, requiring pruning (which risks false "concurrent" verdicts). *Version vectors* — one entry per replica rather than per client — are the practical variant.
+**Cost:** the vector grows with the number of nodes that have ever written. In a system with many clients this becomes unwieldy — a million clients means a million-entry vector. Systems then prune old entries, but a pruned vector has lost information, so two versions that really were sequential can wrongly look concurrent. *Version vectors* — one entry per replica rather than per client — are the practical variant, because the number of replicas is small and fixed.
 
 ## Hybrid Logical Clocks (HLC)
 
@@ -125,9 +125,9 @@ GPS receivers and atomic clocks in every datacenter keep skew tightly bounded. T
      only then release locks and acknowledge
 ```
 
-By waiting out the uncertainty window, Spanner guarantees that when a transaction commits, its timestamp is definitely in the past everywhere. That makes timestamps globally comparable, which gives **external consistency** (strict serializability) across regions — plus lock-free consistent snapshot reads at any past timestamp.
+By waiting out the uncertainty window, Spanner guarantees that when a transaction commits, its timestamp is definitely in the past everywhere. That makes timestamps from different machines safely comparable. The result is **external consistency** (also called strict serializability): if transaction T1 finishes before T2 starts — even on another continent — T2 is guaranteed a later timestamp and sees T1's effects. A bonus: you can read a consistent snapshot of the whole database "as of" any past timestamp without taking locks, because every commit's timestamp is trustworthy.
 
-**The cost is explicit:** every read-write transaction pays a few milliseconds of deliberate waiting. Spanner trades latency for the strongest consistency guarantee available — a clean [PACELC](../01-fundamentals/cap-pacelc.html) "PC/EC" system.
+**The cost is explicit:** every read-write transaction pays a few milliseconds of deliberate waiting. Spanner trades latency for the strongest consistency guarantee available — a clean [PACELC](../01-fundamentals/cap-pacelc.html) "PC/EC" system: it picks consistency both during a partition (PC) and in normal operation (EC), paying with availability and latency respectively.
 
 **The insight worth stating:** you cannot eliminate clock uncertainty, but you *can* measure it and wait for it to pass. That's a fundamentally different strategy from pretending it doesn't exist.
 

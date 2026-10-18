@@ -41,7 +41,7 @@ Any engine can be swapped without moving data. Storage costs cents per gigabyte-
 
 ## Parquet: why columnar files are so much faster
 
-A Parquet file stores data column by column within row groups, with statistics attached at every level.
+A Parquet file is split into **row groups** — horizontal slices of, say, a million rows each. Inside each row group, data is stored column by column, and statistics (min, max, null count) are attached at every level.
 
 ```diagram
    PARQUET FILE
@@ -64,7 +64,7 @@ Three separate wins compound here:
 
 - **Column pruning.** Reading 2 of 50 columns reads ~4% of the bytes.
 - **Predicate pushdown via statistics.** Min/max per row group skips whole chunks without decompressing them.
-- **Compression that actually works.** A column holds one type with similar values, so dictionary encoding, run-length encoding, and delta encoding all apply. 5–10× compression on real data is typical, versus ~2× for row-oriented JSON.
+- **Compression that actually works.** A column holds one type with similar values, so dictionary encoding, run-length encoding, and delta encoding (storing each value as the small difference from the previous one — ideal for sorted timestamps) all apply. 5–10× compression on real data is typical, versus ~2× for row-oriented JSON.
 
 Combined with [vectorized execution](query-execution.html), this is why a scan over a Parquet dataset can beat a row-store by two orders of magnitude on the same hardware. The mechanism is entirely covered by [columnar storage](olap-columnar.html) — Parquet is that idea serialised to a file.
 
@@ -106,7 +106,7 @@ WHERE dt = '2026-08-01'
 
 Users had to know the physical layout and repeat it in every query. Worse, changing the partitioning scheme meant rewriting the entire table.
 
-Iceberg decouples them: the table declares a *transform* (`days(event_time)`), and the engine derives partition pruning from a predicate on the natural column. You can also change the partitioning scheme without rewriting history — old data keeps its old layout, new data uses the new one, and queries handle both.
+Iceberg decouples them: the table declares a *transform* (`days(event_time)` — "partition by the day part of `event_time`"). Users then just write `WHERE event_time > '2026-08-01'`, the column they naturally think in, and the engine works out for itself which day partitions that condition rules out. You can also change the partitioning scheme without rewriting history — old data keeps its old layout, new data uses the new one, and queries handle both.
 
 This is a small-sounding change that removed an entire class of "why is my query scanning everything" incident.
 :::
@@ -133,6 +133,8 @@ A **table format** adds a thin layer of bookkeeping on top of those files that s
    Readers holding the old pointer keep seeing a consistent old snapshot.
 ```
 
+Read it top to bottom. The **catalog** is a small service (or database table) that stores one thing per table: which metadata file is current. Everything below it is an immutable file in object storage. A writer adds new Parquet files and new metadata files describing them, then asks the catalog to swap the pointer to the new metadata file — "only if it still points where I last saw it". If another writer got there first, the swap fails and the writer retries. Until the swap, nobody can see the new files.
+
 That one atomic pointer swap delivers:
 
 | Capability | How it works | Why you care |
@@ -144,9 +146,16 @@ That one atomic pointer swap delivers:
 | **Row-level deletes** | Delete files or copy-on-write rewrites | GDPR erasure, CDC merge, corrections |
 | **File pruning** | Per-file statistics in the manifests | Skip files without opening them |
 
+The two styles of row-level delete trade write cost for read cost. **Copy-on-write** rewrites every data file that contains a deleted row — slow to delete, but reads stay simple. **Merge-on-read** writes a small "delete file" listing which rows are gone, and every reader filters them out on the fly — fast to delete, slightly slower to read until compaction folds the deletes in.
+
 The three contenders — **Iceberg**, **Delta Lake**, **Hudi** — differ less than the discourse suggests. Iceberg has the broadest engine-neutral adoption; Delta is strongest inside the Databricks ecosystem; Hudi was built around incremental upserts and still leads there. For a new project without an existing platform commitment, Iceberg is the safe default.
 
-The formats are also converging. Databricks bought Tabular — the company founded by Iceberg's creators — in 2024; Delta can publish Iceberg metadata for the same files (UniForm); Iceberg's v3 spec (2025) adopted Delta-style deletion vectors and a semi-structured `variant` type; and the clouds now sell managed Iceberg tables outright. Amazon S3 Tables (December 2024) runs compaction and snapshot expiry for you, which removes the most common way a lakehouse rots.
+The formats are also converging:
+
+- Databricks bought Tabular — the company founded by Iceberg's creators — in 2024.
+- Delta can publish Iceberg metadata for the same files (UniForm), so one copy of the data is readable as either format.
+- Iceberg's v3 spec (2025) adopted Delta-style deletion vectors (a compact bitmap per file marking which rows are deleted) and a semi-structured `variant` type for JSON-like data.
+- The clouds now sell managed Iceberg tables outright. Amazon S3 Tables (December 2024) runs compaction and snapshot expiry (deleting old snapshots and the files only they referenced) for you — the two maintenance jobs whose neglect is the most common way a lakehouse rots.
 
 The same shape — immutable files plus one atomically swapped pointer — now sits under whole databases, queues and search engines that keep nothing on local disk; see [databases on object storage](databases-on-object-storage.html).
 
@@ -165,9 +174,9 @@ With storage solved, batch compute is comparatively simple: read files, transfor
 ```diagram
    SHUFFLE
 
-   Map tasks partition their output by hash(key) % N
+   M map tasks partition their output by hash(key) % N
      → written to local disk
-   Reduce tasks fetch their partition from every map task
+   N reduce tasks each fetch their partition from every map task
      → M × N network transfers
 
    Costs: disk write + network + disk read + often a sort
@@ -176,9 +185,11 @@ With storage solved, batch compute is comparatively simple: read files, transfor
      and where they fail. Everything else is embarrassingly parallel.
 ```
 
+"Embarrassingly parallel" means each task can work on its own slice of files with no need to talk to any other task — so adding machines speeds it up almost perfectly. The shuffle is the one step where tasks depend on each other.
+
 The two failure modes worth knowing:
 
-- **Skew.** One key holds 40% of the rows, so one task runs for an hour while 999 finish in a minute. Fixes: salt the hot key (append a random suffix, aggregate in two stages), or broadcast the small side of the join so there's no shuffle at all.
+- **Skew.** One key holds 40% of the rows, so one task runs for an hour while 999 finish in a minute. Fixes: salt the hot key — turn `IN` into `IN#0` … `IN#9` by appending a random suffix, so its rows spread over 10 tasks; aggregate each piece, then combine the 10 partial results in a second, small stage. Or broadcast the small side of the join so there's no shuffle at all.
 - **Spill.** A task's partition doesn't fit in memory and goes to disk. Fixes: more partitions, so each is smaller.
 
 **Avoid shuffles where you can.** A broadcast join — replicating a small table to every task — eliminates the shuffle entirely and is often 10× faster. Pre-partitioning ("bucketing") a table by its join key means a later join can skip the shuffle too.

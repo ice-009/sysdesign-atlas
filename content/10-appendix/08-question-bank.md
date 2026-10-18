@@ -14,7 +14,7 @@ tags: [practice, questions, drills]
 
 ## How to use this
 
-Do **not** read these and imagine answers. Recognition is nearly free to acquire and nearly worthless in the room.
+Do **not** read these and imagine answers. Recognising a good design when you read one is easy to learn and nearly worthless in the room, where you have to produce one from a blank page.
 
 **The protocol:**
 
@@ -179,7 +179,7 @@ Prompts marked ★ are the highest-frequency ones. If you only do ten, do those.
 - Design a multi-tenant API gateway
 - Design a webhook delivery service
 
-**Follow-ups:** What happens when the coordination store is down — fail open or closed? How do you guarantee a job runs exactly once? What if a worker dies holding a claim? How do you prevent one tenant from starving others?
+**Follow-ups:** What happens when the coordination store is down — fail open (let everything through) or closed (block everything)? How do you guarantee a job runs exactly once? What if a worker dies holding a claim? How do you prevent one tenant from starving others?
 
 ---
 
@@ -194,7 +194,7 @@ Prompts marked ★ are the highest-frequency ones. If you only do ten, do those.
 - Design a version control system
 - Design a calendar with shared availability
 
-**Follow-ups:** What happens when two people edit the same word? OT or CRDT, and why? How does undo work with multiple authors? How do you persist and replay history?
+**Follow-ups:** What happens when two people edit the same word? OT (operational transformation) or CRDT (conflict-free replicated data type), and why? How does undo work with multiple authors? How do you persist and replay history?
 
 ---
 

@@ -16,7 +16,11 @@ unlocks: Running a shared GPU fleet without either idle capacity or perpetually 
 
 ## Why a normal scheduler fails
 
-A web workload is elastic, fungible, and fast to start. Bin-pack it anywhere; if a pod is slow to schedule, nobody notices.
+A web workload has three convenient properties:
+
+- **Elastic** — one replica is useful on its own, and you can add or remove replicas at will.
+- **Fungible** — any machine is as good as any other, so the scheduler can bin-pack it (squeeze it into whatever node has room).
+- **Fast to start** — a pod is up in seconds, so if one is slow to schedule, nobody notices.
 
 GPU workloads violate all three assumptions:
 
@@ -87,7 +91,7 @@ The unit of allocation for distributed work is not a GPU. It is **a topology-con
 
 A job specification should say: 64 GPUs, arranged as 8 nodes of 8, with the 8-GPU groups NVLink-connected and the nodes sharing a spine. Anything less and the scheduler is free to hand you a configuration that runs at a fraction of the speed.
 
-This is the same class of problem as rack-aware replica placement in a database — the scheduler must model the physical topology because the workload's performance depends on it. The difference is that here the penalty is 5× rather than 5%.
+This is the same class of problem as rack-aware replica placement in a database, where copies of data are deliberately put on different racks so one rack failure can't lose them all. In both cases the scheduler must model the physical topology because the workload depends on it. The difference is that here getting it wrong costs 5× in speed rather than 5%.
 :::
 
 Kubernetes itself is catching up. **Dynamic Resource Allocation** (DRA), generally available since Kubernetes 1.34 in 2025, lets a pod request devices by attributes and constraints — "four GPUs in the same NVLink domain" — instead of a bare count of `nvidia.com/gpu`. Gang scheduling and quotas still come from Kueue or Volcano in most clusters.
@@ -165,7 +169,7 @@ Three consequences for how you plan:
 
 **Spot capacity works for training, not serving.** With good checkpointing and elastic recovery, preemptible instances at a large discount are genuinely viable for training — you were already handling failures twice a day. For latency-sensitive inference, an eviction is an outage.
 
-**Utilisation is the whole game.** A cluster at 40% utilisation has doubled its effective cost per unit of work. The levers are: backfilling idle capacity with preemptible batch, reclaiming idle interactive sessions, right-sizing requests (people ask for 8 GPUs and use 2), and shifting flexible work to off-peak.
+**Utilisation is the whole game.** A cluster at 40% utilisation has doubled its effective cost per unit of work. The levers are: backfilling (filling GPUs that would otherwise sit idle with preemptible batch jobs, which get evicted the moment their owner needs them back), reclaiming idle interactive sessions, right-sizing requests (people ask for 8 GPUs and use 2), and shifting flexible work to off-peak.
 
 :::derive What idle capacity costs
 ```

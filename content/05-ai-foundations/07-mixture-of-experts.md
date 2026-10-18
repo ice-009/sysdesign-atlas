@@ -16,9 +16,9 @@ unlocks: Understanding why frontier models are sparse, and what that does to you
 
 ## The constraint MoE breaks
 
-In an ordinary — **dense** — transformer, every one of the model's parameters is used for every token. Knowledge and cost are therefore welded together: ten times the parameters means ten times the work per token.
+In an ordinary — **dense** — transformer, every one of the model's parameters is used for every token. So how much a model can know (its parameter count) and what each token costs to compute are locked together: ten times the parameters means ten times the work per token.
 
-**Mixture of Experts** breaks that weld. Replace each feed-forward block with many parallel copies of it — the **experts** — and add a small **router** that picks two of them for each token. The model can then hold enormous knowledge while any individual token only pays for the fraction it actually used.
+**Mixture of Experts** breaks that link. Replace each feed-forward block with many parallel copies of it — the **experts** — and add a small **router** that picks two of them for each token. The model can then hold enormous knowledge while any individual token only pays for the fraction it actually used.
 
 ```diagram
    DENSE FFN                        MoE FFN
@@ -72,7 +72,8 @@ A small learned router — usually one linear layer — scores each expert for e
      pick top-k (typically k = 1 or 2)
      output = Σ  score_i × expert_i(x)   over the chosen experts
               ─────────
-              gate weights, so gradients reach the router
+              the router's scores scale each output, so
+              training can learn to route better
 
    Routing is per TOKEN, per LAYER.
    A sequence of 1,000 tokens through 60 MoE layers makes
@@ -83,7 +84,7 @@ That last point is what makes MoE serving hard: **routing is data-dependent and 
 
 ## Load balancing, the central training problem
 
-Left alone, routing collapses. A slightly better expert gets picked more often, receives more gradient, gets better still, and ends up receiving nearly all traffic while the others atrophy.
+Left alone, routing collapses. A slightly better expert gets picked more often, so it receives more training updates, gets better still, and gets picked even more. It ends up receiving nearly all traffic, while the others are rarely chosen, barely trained, and effectively wasted.
 
 ```diagram
    WITHOUT balancing                 WITH an auxiliary loss
@@ -106,9 +107,9 @@ DeepSeek-V3 (2024) showed a way around that cost: **auxiliary-loss-free balancin
 :::trap Token dropping is real and mostly invisible
 With a capacity factor of 1.25, an expert accepts at most 1.25× its fair share. Overflow tokens receive no FFN computation in that layer at all.
 
-At training time this is a regulariser and broadly fine. At **inference** time it's a correctness problem: the same input can produce different outputs depending on what else is in the batch, because batch composition determines which tokens overflow.
+At training time this is a regulariser — a bit of noise that stops the model leaning too hard on any one path — and broadly fine. At **inference** time it's a correctness problem: the same input can produce different outputs depending on what else is in the batch, because batch composition determines which tokens overflow.
 
-Production inference systems therefore either use a large capacity factor, or drop-free routing that reassigns overflow to the next-best expert. If you ever see nondeterministic outputs from an MoE model at temperature 0, this is the first thing to check.
+Production inference systems therefore either use a large capacity factor, or drop-free routing that reassigns overflow to the next-best expert. Temperature 0 means the model always picks its single most likely next token, so the same prompt should give the same output every time. If you ever see an MoE model give different outputs at temperature 0, this is the first thing to check.
 :::
 
 ## Serving MoE: three genuine problems
@@ -141,7 +142,7 @@ Experts get distributed across GPUs. Each token must then travel to whichever GP
    60 MoE layers → 120 all-to-all operations per forward pass.
 ```
 
-All-to-all is the most demanding collective there is — every node talks to every other node. On NVLink inside a node it's tolerable; across nodes over InfiniBand it becomes the dominant cost. This is why MoE serving strongly prefers to keep expert parallelism *within* a node, and why interconnect bandwidth matters even more for MoE than for dense models. See [interconnect and collectives](../06-ai-infrastructure/interconnect-and-collectives.html).
+A **collective** is a communication step that every GPU in the group takes part in at once. All-to-all is the most demanding collective there is — every GPU sends something to every other GPU. Inside one server (a node), GPUs are joined by NVLink, which is fast enough that this is tolerable. Across servers the traffic goes over InfiniBand, a network several times slower, and the all-to-all becomes the dominant cost. This is why MoE serving strongly prefers to keep expert parallelism *within* a node, and why interconnect bandwidth matters even more for MoE than for dense models. See [interconnect and collectives](../06-ai-infrastructure/interconnect-and-collectives.html).
 
 ### 3. Load imbalance at inference
 
@@ -180,11 +181,11 @@ MoE is the right architecture when you are **compute-limited and memory-rich** �
 
 It is frequently the wrong choice for inference on constrained hardware:
 
-- Batch size 1, memory-limited: you pay for all the parameters and get the FLOPs of a small model, with the worst of both. A dense model of the same memory footprint would be strictly better.
+- Batch size 1, memory-limited: you fill memory with every expert, but each token only uses two of them. A dense model filling the same memory uses all of its parameters on every token, and would be strictly better.
 - Edge or single-GPU deployment: the memory requirement alone rules it out.
 - Latency-critical serving: two all-to-all collectives per layer add real, hard-to-hide latency.
 
-MoE earns its keep at high batch sizes on multi-GPU nodes with fast interconnect, where the memory is amortised across many concurrent requests and communication overlaps with compute. That's a specific operating regime, not a general improvement.
+MoE earns its keep at high batch sizes on multi-GPU nodes with fast interconnect. There, the memory cost is shared across many concurrent requests (and with hundreds of tokens per batch, every expert has work to do), and the GPUs can compute one part of the batch while another part is in transit, hiding the communication time. That's a specific operating regime, not a general improvement.
 :::
 
 ## Exercise

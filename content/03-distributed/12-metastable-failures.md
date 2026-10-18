@@ -48,7 +48,7 @@ Every metastable failure in the literature has the same parts:
 |---|---|---|
 | **Vulnerable state** | Running with little headroom, so a small hit tips it over | 80–90% utilisation; a cache doing most of the work |
 | **Trigger** | A temporary event that pushes load above capacity | A GC pause, a slow dependency, a deploy, a burst, a failover |
-| **Sustaining effect** | A feedback loop that keeps load above capacity after the trigger ends | Retries, cache misses, timeouts that waste work, lease storms |
+| **Sustaining effect** | A feedback loop that keeps load above capacity after the trigger ends | Retries, cache misses, timeouts that waste work, lease storms (thousands of machines renewing expired leases at once) |
 
 The trigger gets the blame in the incident review — "the database had a slow minute" — but the trigger is nearly irrelevant. Slow minutes happen every week. The sustaining effect is what turned a slow minute into a slow day.
 
@@ -131,7 +131,7 @@ A queue that serves the oldest request first is the worst possible policy here: 
 
 AWS's post-event summary for the October 19–20, 2025 outage in us-east-1 shows the shape clearly. The trigger was a race condition in DynamoDB's automated DNS management, which left a regional endpoint unresolvable. That was fixed within about three hours.
 
-EC2 instance launches stayed broken for many hours longer. The internal system that manages EC2's physical servers keeps a lease for each one, and while DynamoDB was unreachable those leases timed out. When DynamoDB came back, the system tried to re-establish leases on a huge number of servers at once; the backlog grew faster than it could be worked through. In AWS's words, it "had entered a state of congestive collapse and was unable to make forward progress". Engineers recovered it by **throttling incoming work and restarting hosts** to clear the queues — and kept request throttling in place until the early afternoon while everything caught up.
+EC2 instance launches stayed broken for many hours longer. The internal system that manages EC2's physical servers keeps a lease for each one — a time-limited "this server is healthy and available" record that has to be renewed regularly. While DynamoDB was unreachable, renewals failed and those leases timed out. When DynamoDB came back, the system tried to re-establish leases on a huge number of servers at once; the backlog grew faster than it could be worked through. In AWS's words, it "had entered a state of congestive collapse and was unable to make forward progress". Engineers recovered it by **throttling incoming work and restarting hosts** to clear the queues — and kept request throttling in place until the early afternoon while everything caught up.
 
 The trigger was fixed early. The sustaining effect — a recovery backlog that grew faster than it drained — needed humans.
 
@@ -141,7 +141,7 @@ The goal isn't to prevent triggers; they're inevitable. It's to make sure that w
 
 ### Bound the amplifiers
 
-**Retry budgets, not retry counts.** Instead of "retry each call up to 3 times", allow retries to add at most, say, 10% to the request rate — a token bucket that refills with successful calls. In normal times every failure can be retried. In an outage, retries are capped at a tenth of traffic instead of multiplying it.
+**Retry budgets, not retry counts.** Instead of "retry each call up to 3 times", allow retries to add at most, say, 10% to the request rate. One way to build it is a token bucket: every successful call adds 0.1 of a token, and every retry spends one whole token. When the bucket is empty, failures are not retried. In normal times every failure can be retried. In an outage, retries are capped at a tenth of traffic instead of multiplying it.
 
 **Retry at one layer only.** Usually the outermost one, which knows whether the user is still waiting. Inner layers fail fast and report the error upward.
 

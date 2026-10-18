@@ -37,9 +37,9 @@ The most useful distinction, and one that is frequently blurred.
 
 The broker tracks per-message state. A consumer takes a message, acknowledges it, and the broker **deletes** it. Messages are distributed among consumers — each message goes to exactly one.
 
-- Rich routing (topics, headers, fanout exchanges), per-message TTL, priority queues, and delayed delivery.
-- Individual message acknowledgment means one poison message doesn't block others.
-- Consumers are simple: no offset management.
+- Rich routing (by topic, by header, or *fanout* — copying each message to several queues), per-message TTL, priority queues, and delayed delivery.
+- Individual message acknowledgment means one **poison message** — a message that makes the consumer fail every time it's processed, say because its data is malformed — doesn't block others. The broker can set it aside and keep handing out the rest.
+- Consumers are simple: they don't have to remember how far they've read, because the broker tracks that.
 - Throughput is lower (per-message bookkeeping), and once consumed, a message is gone — you can't replay.
 
 ### Log-based systems (stream semantics)
@@ -59,11 +59,15 @@ An append-only, partitioned, durable log. Consumers track their own **offset**; 
 
 - **Replay.** Reset the offset and reprocess history — invaluable for bugs, backfills, and new consumers that need the past.
 - **Multiple independent consumers** of the same stream, each with its own position.
-- **Very high throughput** — sequential disk writes, zero-copy reads, batching. Hundreds of MB/s per broker.
+- **Very high throughput** — appending to the end of a file is the fastest thing a disk does; reads are sent from disk to the network without being copied through the application ("zero-copy"); and messages move in batches. Hundreds of MB/s per broker.
 - **Ordering within a partition** is guaranteed.
-- Costs: no per-message ack (a stuck message blocks its partition), coarser retry semantics, more operational complexity, and consumer parallelism is capped by partition count.
+- Costs:
+  - No per-message ack. The consumer only records "I've processed everything up to offset 7", so it can't skip a message that keeps failing and come back to it later — a stuck message blocks its whole partition.
+  - Coarser retries: to retry one message you either stop the partition or copy the message to a separate retry topic yourself.
+  - More operational complexity.
+  - Consumer parallelism is capped by partition count.
 
-**Choosing:** need replay, event sourcing, multiple consumers, or very high throughput → log. Need complex routing, per-message priority/TTL, or simple task distribution → broker. "Kafka for the event backbone, SQS/RabbitMQ for task queues" is a common and defensible combination.
+**Choosing:** need replay, event sourcing (storing every change as an event and rebuilding state from that history), multiple consumers, or very high throughput → log. Need complex routing, per-message priority/TTL, or simple task distribution → broker. "Kafka for the event backbone, SQS/RabbitMQ for task queues" is a common and defensible combination.
 
 ## Delivery semantics
 
@@ -80,9 +84,12 @@ These three phrases describe *when the consumer tells the queue "I've got this"*
 :::trap "Exactly-once delivery"
 True exactly-once *delivery* is impossible over an unreliable network. (It's the two generals problem: two commanders can only coordinate by messenger through hostile territory, and no number of confirmations ever makes both certain, because the last messenger might not have arrived.) A sender that gets no acknowledgement cannot tell whether the message arrived, and has to choose between resending — risking a duplicate — and not, risking a loss.
 
-What systems actually provide is **exactly-once processing**: at-least-once delivery plus idempotent consumers, or a transactional read-process-write within one system (Kafka's transactions do this for Kafka-to-Kafka pipelines only).
+What systems actually provide is **exactly-once processing**, in one of two ways:
 
-The correct interview answer: "I'd use at-least-once delivery and make the consumer idempotent — dedupe on a message ID, or make the operation naturally idempotent with an upsert. Exactly-once delivery isn't achievable across systems; exactly-once *effect* is, and that's what matters." See [Idempotency](../03-distributed/idempotency.html).
+- **At-least-once delivery plus idempotent consumers.** An idempotent operation has the same effect whether it runs once or five times, so a duplicate delivery does no harm.
+- **A transactional read-process-write within one system.** Reading the input, writing the output and recording progress all commit together or not at all. Kafka's transactions do this, but only when both input and output are Kafka topics.
+
+The correct interview answer: "I'd use at-least-once delivery and make the consumer idempotent — dedupe on a message ID, or make the operation naturally idempotent with an upsert ("insert this row, or overwrite it if it already exists"). Exactly-once delivery isn't achievable across systems; exactly-once *effect* is, and that's what matters." See [Idempotency](../03-distributed/idempotency.html).
 :::
 
 ## Ordering
@@ -105,7 +112,11 @@ Choose the ordering key as the entity whose events must be sequential. This is e
 - If a failed message is retried later while subsequent ones succeeded, order is lost.
 - Producer-side retries can reorder unless the producer enforces sequencing (Kafka's idempotent producer does this with sequence numbers).
 
-The robust design response: **prefer commutative or version-checked operations over relying on order.** "Set status to X if version > current" survives reordering; "increment" doesn't care about order; "apply this delta" does.
+The robust design response: **prefer commutative or version-checked operations over relying on order.** A *commutative* operation gives the same result in any order. A *version-checked* one carries a version number and is ignored if it's older than what's already stored.
+
+- "Set status to X if version > current" survives reordering: a late, older update is simply rejected.
+- "Increment" doesn't care about order: +1 then +1 is the same either way.
+- "Apply this delta" does care — a patch written against one version of the data can corrupt it if applied on top of a different one.
 
 ## Consumer groups and scaling
 
@@ -117,9 +128,9 @@ Parallelism comes from partitions:
    6 partitions, 8 consumers  → 2 consumers IDLE      ✗ wasted
 ```
 
-**Partition count is your parallelism ceiling**, and it's awkward to increase later because it changes the key→partition mapping (breaking ordering for in-flight keys). Over-provision partitions up front — the same "pre-split generously" logic as virtual shards.
+**Partition count is your parallelism ceiling**, and it's awkward to increase later because it changes the key→partition mapping. User 42's older events sit in partition 3, but after the change their new events hash to partition 5. A consumer can then read the new events before it has finished the old ones, so that user's ordering breaks. Over-provision partitions up front — the same "pre-split generously" logic as virtual shards.
 
-**Rebalancing** happens when consumers join or leave: partitions are reassigned. Naive rebalancing stops all consumption briefly ("stop the world"); modern protocols do it incrementally. Frequent rebalances — usually caused by consumers exceeding poll timeouts during slow processing — are a classic production pathology worth mentioning.
+**Rebalancing** happens when consumers join or leave: partitions are reassigned. Naive rebalancing stops all consumption briefly ("stop the world"); modern protocols do it incrementally. Frequent rebalances are a classic production problem worth mentioning. The usual cause: a consumer must check back with the broker every so often (a *poll timeout*) to prove it's alive. If it spends too long on a slow batch, it misses that deadline and is declared dead. Its partitions are reassigned, it reappears, they're reassigned again — and little work gets done.
 
 ## Backpressure and queue depth
 
@@ -178,6 +189,8 @@ You need to update the database *and* publish an event. Two systems, no shared t
    [relay] poll outbox / read WAL → publish → mark sent
 ```
 
+(The relay either polls the `outbox` table for unsent rows, or reads the database's write-ahead log — its internal record of every committed change — to spot new outbox rows as they commit.)
+
 Now the event is published at-least-once and never diverges from the data. Combined with an idempotent consumer, you get exactly-once *effect*. See [CDC & Outbox](../04-data/cdc-outbox.html).
 
 ## Queue vs direct call
@@ -203,7 +216,7 @@ Don't use a queue for everything. A direct synchronous call is right when the ca
 :::paper Log-structured messaging
 *Kafka: A Distributed Messaging System for Log Processing* (Kreps, Narkhede & Rao, NetDB 2011) is the original design; Jay Kreps' essay *The Log: What every software engineer should know about real-time data's unifying abstraction* is the conceptual argument and is worth reading in full.
 
-*Amazon SQS* and Google Pub/Sub's documentation cover the visibility-timeout model, which is a genuinely different design from the log model and suited to different problems.
+*Amazon SQS* and Google Pub/Sub's documentation cover the visibility-timeout model: when a consumer takes a message, it is hidden from other consumers for a set time. If the consumer doesn't acknowledge it before that time runs out, the message reappears for someone else. It is a genuinely different design from the log model and suited to different problems.
 :::
 
 ## Check yourself

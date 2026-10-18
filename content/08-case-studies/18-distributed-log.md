@@ -176,7 +176,7 @@ At-least-once is the usual choice, with consumers that are [idempotent](../03-di
 
 **Hot partitions.** A skewed key — one giant customer — overloads one partition. Fixes: a better key, or a key with a small random suffix for that customer (giving up strict ordering for them).
 
-**Tiered storage.** Keep recent segments on local disk and move older ones to [object storage](../02-building-blocks/object-storage.html). Retention can then be months, at object-storage prices, while the brokers only hold the hot tail.
+**Tiered storage.** Keep recent segments on local disk and move older ones to [object storage](../02-building-blocks/object-storage.html). Retention can then be months, at object-storage prices, while the brokers' own disks hold only the most recent data — the part consumers are actually reading right now.
 
 **Diskless topics** go a step further. In the cloud, brokers copying data to followers in other availability zones pay for every byte that crosses a zone — often the largest line on a Kafka bill. A diskless design has brokers batch incoming messages and write them straight to object storage, which already replicates across zones. Brokers become stateless, and any broker can serve any partition. The cost is latency: an object-storage write takes hundreds of milliseconds rather than a few. WarpStream (acquired by Confluent in 2024) built a Kafka-compatible system this way, and Apache Kafka accepted KIP-1150 for diskless topics in March 2026. Choose per topic: classic replication where latency matters, diskless for high-volume logs where a second of delay doesn't. The general pattern, and its batching and request-cost arithmetic, is covered in [databases on object storage](../04-data/databases-on-object-storage.html).
 
@@ -189,7 +189,7 @@ At-least-once is the usual choice, with consumers that are [idempotent](../03-di
 **A poison message** that crashes the consumer every time. Count failures per message; after a few, write it to a dead-letter topic and move on, so one bad message doesn't block the partition forever.
 
 **"Why not just use a database table as a queue?"**
-> "It works at small scale. But consumers poll with `SELECT … FOR UPDATE SKIP LOCKED`, deletes fragment the table, and many independent readers each need their own copy or flags. A log makes multiple readers, replay and retention free, and turns every write into an append."
+> "It works at small scale. But consumers must keep polling with `SELECT … FOR UPDATE SKIP LOCKED` (lock some unclaimed rows, skipping rows another consumer already locked), deletes fragment the table, and many independent readers each need their own copy or flags. A log makes multiple readers, replay and retention free, and turns every write into an append."
 
 :::exercise Design decisions
 1. A topic needs ordering per customer and peaks at 200,000 messages/s; one consumer handles 5,000/s. How many partitions, at minimum? How many would you create, and why more?

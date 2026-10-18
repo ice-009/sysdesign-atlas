@@ -114,8 +114,8 @@ That forces product and infrastructure changes:
 Because the work is overwhelmingly decode, the serving stack shifts:
 
 - **More decode capacity.** In a [disaggregated](inference-engines.html) deployment — separate GPU pools for prefill and decode — reasoning traffic needs a much larger decode pool relative to prefill than chat does. The prefill-to-decode ratio becomes a tuning knob driven by your mix of chat and reasoning traffic.
-- **Speculative decoding pays off more.** [Speculative decoding](../05-ai-foundations/decoding-strategies.html) speeds up the bandwidth-bound decode phase by letting a cheap drafter propose tokens that the big model verifies in one pass. Decode-heavy workloads gain the most from it, and built-in multi-token-prediction drafters make it cheap to deploy. The usual caveat holds: at very high batch sizes the GPU is busy and the gain shrinks.
-- **Separate lanes.** A single 10-minute reasoning request occupies a slot that could have served dozens of chat turns. Put reasoning traffic in its own priority lane, with its own concurrency limits, so a burst of long jobs can't starve interactive chat — the same [bulkhead](../03-distributed/backpressure.html) idea as anywhere else.
+- **Speculative decoding pays off more.** [Speculative decoding](../05-ai-foundations/decoding-strategies.html) speeds up the bandwidth-bound decode phase by letting a cheap drafter propose tokens that the big model verifies in one pass. Decode-heavy workloads gain the most from it. Some models are trained with extra multi-token-prediction (MTP) heads that guess several upcoming tokens, and those heads can serve as the drafter — so there's no separate draft model to deploy. The usual caveat holds: at very high batch sizes the GPU's compute is already busy, so verifying drafts (some of which get rejected) is no longer free and the gain shrinks.
+- **Separate lanes.** A single 10-minute reasoning request occupies a slot that could have served dozens of chat turns. Put reasoning traffic in its own priority lane, with its own concurrency limits, so a burst of long jobs can't starve interactive chat. This is the same [bulkhead](../03-distributed/backpressure.html) idea as anywhere else: walls between pools of capacity, so trouble in one compartment can't sink the others.
 
 ## Budgets: making thinking a dial
 
@@ -139,7 +139,7 @@ Newer reasoning models can call tools — search, code execution, other APIs —
      └── KV cache keeps growing through every step
 ```
 
-Everything from the agent pages applies: bound the number of tool calls, enforce timeouts, and authorise tools on the user's identity. One serving detail matters too: APIs that let you carry the model's reasoning state from one call to the next (instead of discarding it) keep the prompt prefix stable, which keeps prefix caching effective across turns.
+Everything from the agent pages applies: bound the number of tool calls, enforce timeouts, and authorise tools on the user's identity. One serving detail matters too. Some APIs let you carry the model's reasoning from one call to the next instead of discarding it. That matters for cost: if the earlier reasoning is dropped, the next call's prompt no longer matches what's in the cache from that point on, so it must be prefilled again. Keeping it means each new call starts with exactly the prefix already cached, and prefix caching keeps working across turns.
 
 ## Cost and rate limits
 

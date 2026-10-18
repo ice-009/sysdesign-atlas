@@ -45,12 +45,12 @@ That's the whole appeal: **per-node cost is constant regardless of cluster size*
 
 **Strengths:**
 - **Scalable** — O(1) messages per node per round; total O(N), not O(N²).
-- **Robust** — no single point of failure. Random peer selection means the protocol routes around failures automatically.
+- **Robust** — no single point of failure. Because each node picks different random peers every round, a dead node or broken link just means the information arrives via someone else instead.
 - **Self-healing** — a node that misses updates gets them in a later round. Message loss just slows convergence slightly.
 - **Simple** — no election, no leader, no configuration to keep consistent.
 
 **Weaknesses, and these determine where you can use it:**
-- **Eventually consistent.** There's a window where nodes disagree. Bounded probabilistically, not absolutely.
+- **Eventually consistent.** There's a window where nodes disagree. You can say "after 15 rounds, almost certainly everyone knows", but never "after 15 rounds, guaranteed" — the randomness could, very rarely, keep skipping one node.
 - **Redundant messages.** Nodes receive facts they already know — that's the price of not coordinating.
 - **No strong guarantees.** Gossip is for *convergent, mergeable* information, never for decisions requiring agreement. Membership rumors, yes; "who is the leader," no — that needs [consensus](consensus.html).
 
@@ -64,11 +64,11 @@ That's the whole appeal: **per-node cost is constant regardless of cluster size*
 
 **Two gossip styles, and production uses both.** *Anti-entropy* means constantly comparing your entire picture of the world with a peer's and fixing any differences — thorough, slower, and guaranteed to catch up eventually. *Rumour-mongering* means only passing on things you just learned, and going quiet about them once they seem widely known — far cheaper, with a small chance a node misses a fact entirely. Production systems combine them: rumor-mongering for speed, periodic anti-entropy as a correctness backstop.
 
-To keep messages small, nodes exchange **digests** (version numbers per node) first, then transfer only the entries that differ — the same principle as the [Merkle tree](quorums.html) comparison used for data repair.
+To keep messages small, nodes exchange **digests** first — a short summary like "I have node-7's info at version 12, node-9's at version 4". Each side then sends only the entries where the other is behind — the same principle as the [Merkle tree](quorums.html) comparison used for data repair.
 
 ## Failure detection
 
-Detecting failure is fundamentally a **guess**. A node that hasn't responded may be dead, partitioned, garbage-collecting, or simply slow. You cannot distinguish these — the FLP result again.
+Detecting failure is fundamentally a **guess**. A node that hasn't responded may be dead, partitioned, garbage-collecting, or simply slow. From the outside, all of these look identical: silence. This is the same fact behind the FLP impossibility result in [consensus](consensus.html) — you can never tell a dead node from a very slow one.
 
 ### Naive: fixed timeout
 
@@ -78,7 +78,7 @@ The problem is that one threshold can't be right for all conditions. Under load,
 
 ### Phi accrual failure detection
 
-Instead of answering "alive or dead?", answer "how surprised am I that I haven't heard from you?" — a **suspicion level** that rises as the silence grows, judged against how regularly that particular peer normally checks in. A node that always replies in 10 ms becomes suspicious after 100 ms; one that's usually erratic gets more rope.
+Instead of answering "alive or dead?", answer "how surprised am I that I haven't heard from you?" — a **suspicion level** that rises as the silence grows, judged against how regularly that particular peer normally checks in. A node that always replies in 10 ms becomes suspicious after 100 ms; one whose replies normally vary between 10 ms and 2 s is given much longer before anyone gets suspicious.
 
 ```diagram
    Track the recent inter-arrival intervals for each peer.
@@ -92,6 +92,8 @@ Instead of answering "alive or dead?", answer "how surprised am I that I haven't
 
    Each caller picks its own threshold for its own risk appetite.
 ```
+
+In plain terms: each node remembers the gaps between a peer's recent heartbeats. When a heartbeat is late, it asks "given those past gaps, how unlikely is a silence this long?" φ is that unlikeliness on a log scale — every +1 means ten times less likely that the peer is merely running late.
 
 **Why this is better:** it *adapts*. On a fast, stable network the detector becomes sensitive; on a jittery one it becomes tolerant automatically — no manual tuning per environment. And different consumers can act at different confidence levels: stop routing new work at φ=3 (cheap, reversible), trigger a failover at φ=8 (expensive, disruptive).
 
@@ -120,7 +122,7 @@ Three ideas make this good, and each is worth naming:
 
 - **Indirect probing** distinguishes "B is down" from "the network path from A to B is down." This eliminates a large class of false positives caused by localized network problems.
 - **The suspect state** gives a node a chance to defend itself before eviction — a GC-paused node returns, refutes, and stays in the cluster.
-- **Incarnation numbers** let a node override stale rumors about itself, preventing an old "suspect" message from evicting a healthy node later.
+- **Incarnation numbers** let a node override stale rumors about itself. Each node keeps a counter that only it may increase. When it hears "B is suspect (incarnation 4)", it gossips "B is alive (incarnation 5)", and everyone trusts the higher number. That stops an old "suspect" message still circulating from evicting a healthy node later.
 
 ## Where gossip is used
 

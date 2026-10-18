@@ -30,7 +30,7 @@ A container image is a few hundred megabytes, starts in seconds, and is either c
    canary on error rate           canary on... what, exactly?
 ```
 
-The last two rows are where teams get hurt. A model that is 4% worse at code generation throws no exceptions and fires no alerts. It just quietly makes your product worse until someone notices in a week.
+"Quality is a distribution" means a new model isn't simply right or wrong: it might be better on most prompts, slightly worse on code, and much worse on one rare format, all at once. The last two rows are where teams get hurt. A model that is 4% worse at code generation throws no exceptions and fires no alerts. It just quietly makes your product worse until someone notices in a week.
 
 ## The registry
 
@@ -68,14 +68,14 @@ Rolling out to 200 replicas means moving 28 TB. Naively, that's 200 concurrent p
 
 | Method | Throughput | Notes |
 |---|---|---|
-| **Direct from object storage** | Limited per-connection; throttles under fan-out | Fine at small scale |
+| **Direct from object storage** | Limited per-connection; throttled when hundreds of servers pull at once | Fine at small scale |
 | **Parallel range requests** | 5–10× a single stream | The easy first win |
 | **Regional cache / mirror** | Pay egress once per region | Standard for multi-region |
 | **P2P distribution** (Dragonfly, Kraken) | Scales with fleet size | Replicas seed each other; best for large fleets |
 | **Pre-baked into the node image** | Instant | Inflexible; a new model needs a new image |
 | **Shared network filesystem** | One copy | The filesystem becomes a single point of failure and a bottleneck |
 
-**Lazy loading** is the technique worth knowing: memory-map the weight file and let pages fault in as layers are first touched. The server starts accepting traffic almost immediately and the first few requests are slow while pages load. Combined with `safetensors` — designed for exactly this, zero-copy mmap with no deserialisation — startup drops from minutes to seconds.
+**Lazy loading** is the technique worth knowing. You memory-map the weight file: the operating system treats the file as if it were already in memory, but only actually reads each piece from disk the first time something touches it. So layer 1's weights load when layer 1 first runs, and so on. The server starts accepting traffic almost immediately, and the first few requests are slow while the pieces load. `safetensors` is a weight format designed for exactly this: the bytes on disk are already laid out exactly as they'll sit in memory, so nothing has to be unpacked or converted (no deserialisation). Together they cut startup from minutes to seconds.
 
 :::derive Why a naive rollout takes hours
 ```
@@ -103,7 +103,7 @@ Rolling out to 200 replicas means moving 28 TB. Naively, that's 200 concurrent p
 
 ## Warm-up
 
-A freshly loaded model is slow for reasons beyond loading the weights. The GPU library picks and tunes its fastest routines the first time it sees each request shape, memory pools have to be carved out, and the prefix cache is empty. All of that happens on whoever's request arrives first.
+A freshly loaded model is slow for reasons beyond loading the weights. The GPU library picks and tunes its fastest routines (kernel autotuning) the first time it sees each request shape. Many engines also capture CUDA graphs — a recording of the exact sequence of GPU operations for a given shape, so it can be replayed later without re-issuing each step. Memory pools have to be carved out, and the prefix cache is empty. All of that happens on whoever's request arrives first.
 
 ```diagram
    NAIVE                          WITH WARM-UP
@@ -140,14 +140,14 @@ A **readiness probe** is the check an orchestrator uses to decide a new instance
 }
 ```
 
-**Shadow mode** is disproportionately valuable here and underused. Send real production traffic to the new model, discard its output, and compare against the incumbent's. You get real distribution coverage with zero user risk. What you cannot get from it: anything requiring user feedback, since nobody sees the output.
+**Shadow mode** is disproportionately valuable here and underused. Send real production traffic to the new model, discard its output, and compare against the incumbent's. You get real distribution coverage — the full messy variety of what users actually send, not just the cases in your test set — with zero user risk. What you cannot get from it: anything requiring user feedback, since nobody sees the output.
 
 **Canary needs quality signals, not just error rates.** A model regression shows up as:
 
 | Signal | Detects |
 |---|---|
 | Output length distribution | Truncation, runaway generation, format collapse |
-| Refusal / safety-trigger rate | Over-alignment or under-alignment |
+| Refusal / safety-trigger rate | Over-alignment (refusing harmless requests) or under-alignment (answering ones it shouldn't) |
 | Tool-call validity rate | Structured output degradation — very sensitive |
 | Downstream conversion or task success | The thing you actually care about |
 | Explicit user feedback (thumbs) | Slow signal, high value |
@@ -174,7 +174,7 @@ Beyond canarying, you often want to *measure* which model is better on live traf
 - **Randomise by user, not by request.** Users notice inconsistency within a session, and per-request randomisation contaminates conversation history with two different models' outputs.
 - **Run long enough for slow metrics.** Retention and task-completion signals take days to weeks; latency and validity take minutes.
 - **Watch for interaction effects.** A model that's better in isolation can be worse combined with your prompts, which were tuned for the old one.
-- **Beware novelty.** Behaviour change alone moves engagement metrics for a few days in either direction.
+- **Beware novelty.** Users react to *any* change at first — curious about new behaviour, or annoyed that something feels different. That alone moves engagement metrics for a few days in either direction, so don't judge the winner from the first days' data.
 
 ## Multi-model serving
 

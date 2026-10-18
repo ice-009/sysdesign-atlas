@@ -90,6 +90,8 @@ Two things to point at while writing this:
 
 > "A limit of 100 a minute lets someone send 100 at 11:59:59 and another 100 at 12:00:00 — 200 requests in one second, right at the seam. The sliding counter fixes that cheaply by counting part of the previous window as well: `count = previous × (fraction of window remaining) + current`. It's an approximation, but it's two numbers instead of a list of timestamps."
 
+For example, 15 seconds into the current minute, the last 60 seconds include the final 45 seconds of the previous minute — 75% of it. With 80 requests last minute and 20 so far this minute, the estimate is 80 × 0.75 + 20 = 80, so 20 more are allowed.
+
 ## 4 · Per-key state, and bounding memory (22–30)
 
 ```java
@@ -112,7 +114,7 @@ class InMemoryRateLimiter implements RateLimiter {
 
 Three deliberate decisions worth naming:
 
-1. **`computeIfAbsent`, not "check then put".** The gap between checking and putting is a race. See [Threads and races](../11-lld/concurrency-in-lld.html).
+1. **`computeIfAbsent`, not "check then put".** The gap between checking and putting is a race: two threads can both see the key missing, both create a fresh bucket, and one overwrites the other — losing the requests it already counted. `computeIfAbsent` does the check and the insert as one step. See [Threads and races](../11-lld/concurrency-in-lld.html).
 2. **Lock the per-key object**, so two different users never wait for each other. One lock over the whole map would make the limiter the very bottleneck it exists to prevent.
 3. **Bound the map.** A million keys at ~32 bytes is fine; unlimited growth from made-up keys is not. Evict idle ones — which is exactly the [cache](../11-lld/lru-cache.html) you just designed. *"An evicted key comes back with a full bucket, which is generous rather than strict. I'd rather occasionally allow a burst than wrongly reject a real user, and the window is short enough that it doesn't matter."* Saying which way an approximation errs is a strong habit.
 
@@ -157,7 +159,7 @@ Then the three real options, each with its cost:
 
 | Approach | How | What it costs |
 |---|---|---|
-| **One shared counter** (Redis) | Atomic increment, or a small script so read-and-write is one round trip | Half a millisecond per request, and Redis becomes a hard dependency |
+| **One shared counter** (Redis) | Atomic increment, or a small Lua script that Redis runs as one step, so no other server's request can slip in between the read and the write | Half a millisecond per request, and Redis becomes a hard dependency |
 | **Divide the limit** | Each server gets limit ÷ N and enforces it alone | No added delay; unfair when traffic is uneven, since an idle server's share is wasted |
 | **Local, synced periodically** | Enforce locally, reconcile every few hundred milliseconds | Fast and roughly right; briefly too generous after a spike |
 
@@ -168,7 +170,7 @@ That last question is the senior move — it makes the trade-off about the busin
 :::goat Why this is the perfect two-level rehearsal
 Notice what crossed the boundary unchanged: the algorithm, the lazy refill, the question of which way the approximation errs, and the decision to bound memory. What changed was only *where the state lives* and *what it costs to read it*.
 
-That's true of most systems — the logic travels, the placement of state is the design. If you can narrate this problem at both levels in five minutes each, you can handle an interviewer who zooms without warning.
+That's true of most systems: the logic moves between levels unchanged, and the real design decision is where the state lives. If you can narrate this problem at both levels in five minutes each, you can handle an interviewer who zooms without warning.
 :::
 
 :::exercise Two minutes each

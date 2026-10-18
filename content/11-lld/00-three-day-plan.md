@@ -111,7 +111,7 @@ Solving them isn't the point. **Producing an answer under time pressure** is. Se
 | 40 min | [Seat Booking](../12-hld-bridge/seat-booking.html) | One problem asked at both levels |
 | 30 min | [In-memory cache](lru-cache.html) | A data-structure flavoured question, very common |
 | 30 min | [Rate limiter](../12-hld-bridge/rate-limiter-classes.html) | The same problem, both zoom levels |
-| 45 min | Re-solve **one** Day-2 problem from scratch | Proves you can recall it, not just recognise it |
+| 45 min | Re-solve **one** Day-2 problem from scratch | Proves you can produce it from memory, not just nod along when you see it |
 | 30 min | [The final checklist](../12-hld-bridge/final-checklist.html) | Quick recall, then stop |
 
 :::warn Stop the night before
@@ -127,10 +127,10 @@ Each is written to be answered in 40 minutes, in the same six steps. Pick by wha
 | [Vending Machine](vending-machine.html) | A state machine with money in it — and the change-making trap |
 | [ATM](atm.html) | Keeping a bank's ledger and a cash drawer in agreement through crashes |
 | [Library Management](library-management.html) | Telling a title from its copies; fair reservation queues |
-| [Logging Framework](logging-framework.html) | Strategy, decorator and a defensible singleton, on a hot path |
+| [Logging Framework](logging-framework.html) | Strategy, decorator and a singleton you can defend — in code that runs on every request, so it must be fast |
 | [Alerting System](alerting-system.html) | The observer pattern with its real-world problems: slow listeners, duplicates, storms |
 | [Snake and Ladder](snake-and-ladder.html) | A clean turn-based game, and making randomness testable |
-| [Chess](chess.html) | Polymorphism that earns its keep, and the one rule behind every legal move |
+| [Chess](chess.html) | Polymorphism that's genuinely useful (each piece moves differently), and the one rule behind every legal move |
 
 And one page for reviewing code rather than designing it: [Code smells and refactoring](code-smells.html).
 

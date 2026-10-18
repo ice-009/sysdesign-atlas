@@ -32,6 +32,8 @@ SQL is declarative: you state what you want, not how to get it. Everything betwe
 }
 ```
 
+The rewrite stage turns the query into an equivalent but easier one. Two examples: **subquery flattening** turns a nested `WHERE id IN (SELECT ...)` into an ordinary join, and **predicate pushdown** moves a `WHERE` filter as close to the table scan as possible, so rows are thrown away early instead of being carried through joins first.
+
 The optimizer is where the interesting failures happen, and it fails for one structural reason: **it is guessing.** It cannot know how many rows your `WHERE` clause will actually match without running it, so it estimates from statistics it collected earlier — roughly, "how many distinct values does this column have, and how are they spread out". When the estimate is wrong, the plan is wrong, and the plan being wrong is what a "mysteriously slow query" almost always is.
 
 ## The operator tree
@@ -66,6 +68,8 @@ Reading a plan is reading this tree from the leaves inward: what is scanned, how
 
 Nearly every join in every relational database is one of three, and knowing which one is appropriate is most of query tuning.
 
+Two terms first. In a nested loop, the **outer side** is the table you loop over, and the **inner side** is the one you search once per outer row. In a hash join, the **build side** is the table loaded into an in-memory hash table; the other side is then streamed past it.
+
 | Algorithm | Cost | Best when | Fails when |
 |---|---|---|---|
 | **Nested loop** | O(N × M), or O(N × log M) with an index | Outer side is tiny; inner side is indexed | Outer side is large — the classic 10,000× blowup |
@@ -91,8 +95,8 @@ Nearly every join in every relational database is one of three, and knowing whic
 Three causes, in order of frequency:
 
 1. **Stale statistics.** The table grew or the distribution shifted and `ANALYZE` hasn't run. The optimizer is planning against last month's data.
-2. **Correlated predicates.** `WHERE city = 'Mumbai' AND country = 'India'` — the optimizer multiplies the two selectivities as if independent, estimating maybe 0.001 × 0.02 of the table. In reality the second predicate adds nothing once the first is applied, so the true count is ~1000× higher than estimated. Multi-column statistics or extended statistics objects fix this; most databases don't create them by default.
-3. **Parameter sniffing.** The plan was compiled for `country = 'MT'` (200 rows) and cached, then reused for `country = 'IN'` (40 million rows). Same query text, wildly wrong plan.
+2. **Correlated predicates.** `WHERE city = 'Mumbai' AND country = 'India'` — the optimizer multiplies the two selectivities (the fraction of rows each filter keeps) as if they were independent, estimating maybe 0.001 × 0.02 of the table. In reality the second predicate adds nothing once the first is applied, so the true count is ~1000× higher than estimated. Multi-column statistics or extended statistics objects fix this; most databases don't create them by default.
+3. **Parameter sniffing.** Databases cache plans for repeated queries such as `WHERE country = ?`, using the first value they see to pick the plan. The plan was built for `country = 'MT'` (200 rows, so a nested loop looked fine) and cached, then reused for `country = 'IN'` (40 million rows). Same query text, wildly wrong plan.
 
 Naming *which* of these you'd check, and in what order, is the difference between "I'd look at the query plan" and knowing what you're looking for.
 :::
@@ -104,9 +108,9 @@ Everything hinges on one number per operator: **how many rows will come out of t
 Estimation works from statistics gathered by sampling:
 
 - **Histograms** — the value distribution of a column, in buckets. Answers "how many rows have `age > 40`?"
-- **Distinct counts (NDV)** — how many unique values. Drives join size estimates.
+- **Distinct counts (NDV, "number of distinct values")** — how many unique values. Drives join size estimates: if `orders` has 1M rows and 100K distinct `user_id`s, the optimizer assumes each user matches about 10 orders.
 - **Most-common-values lists** — explicit counts for skewed values, so a value that's 30% of the table isn't averaged away.
-- **Correlation** — how well the physical row order matches the index order, which decides whether an index scan is sequential or random I/O.
+- **Correlation** — how well the physical row order on disk matches the index order. If they match, the rows an index scan wants sit next to each other (sequential I/O); if not, each row is somewhere else on disk (random I/O).
 
 :::derive How estimation errors compound
 ```
@@ -127,9 +131,9 @@ Estimation works from statistics gathered by sampling:
 This is a fundamental limitation, not an implementation gap. It's why some systems now use **adaptive execution**: start executing, count the rows actually produced, and re-plan the remainder if reality diverges from the estimate. Spark's AQE and modern SQL Server both do this.
 
 :::trap "The optimizer will figure it out"
-Optimizers are excellent at plans with 2–4 tables and increasingly unreliable past 8–10, because the plan space grows factorially and the estimates compound.
+Optimizers are excellent at plans with 2–4 tables and increasingly unreliable past 8–10. Two reasons. The number of possible join orders grows factorially — 4 tables have 24 orders, 10 tables have over 3.6 million — so the optimizer can't try them all and starts taking shortcuts. And the estimation errors compound, as shown above.
 
-Practical consequences: prefer a few well-shaped queries to one enormous one; materialise intermediate results when a join tree gets deep; and check `EXPLAIN ANALYZE` for the ratio of estimated to actual rows — a ratio above ~10× at any node is the thing to fix, and fixing it usually means better statistics rather than a query rewrite.
+Practical consequences: prefer a few well-shaped queries to one enormous one; materialise intermediate results (save them to a temporary table, so the next step plans against real row counts) when a join tree gets deep; and check `EXPLAIN ANALYZE` for the ratio of estimated to actual rows — a ratio above ~10× at any node is the thing to fix, and fixing it usually means better statistics rather than a query rewrite.
 :::
 
 ## Reading EXPLAIN properly
@@ -140,14 +144,14 @@ What to look for, in order:
 
 1. **Estimated vs actual rows** at every node. This is the single highest-value signal. A 1000× discrepancy tells you the optimizer was working from bad information, and everything above that node is consequently wrong.
 2. **The most expensive node**, not the top one. Time is reported cumulatively in most systems; you want the node where it was actually spent.
-3. **Sequential scan on a large table** where you expected an index. Usually means the index is unusable — a function applied to the column, a type mismatch, a leading wildcard, or the optimizer correctly deciding the index isn't selective enough.
+3. **Sequential scan on a large table** where you expected an index. Usually means the index is unusable — a function applied to the column (`WHERE lower(email) = ...` can't use an index on `email`), a type mismatch, a leading wildcard (`LIKE '%son'` — the index is sorted by the *start* of the string), or the optimizer correctly deciding the index isn't selective enough (the filter matches so much of the table that reading it all is cheaper).
 4. **Spills to disk.** "Sort Method: external merge, Disk: 480MB" means `work_mem` was too small and the sort went to disk — often a 10–100× penalty for a config value.
 5. **Nested loop with a large outer side.** The blowup described above.
 6. **Rows removed by filter.** If a scan reads 10M rows and filters out 9.99M, you needed a different index.
 
 ## Vectorized execution
 
-The Volcano model's `next()`-per-row design has an overhead problem: for every single row, you pay a virtual function call, a branch, and a trip through the operator's state.
+The Volcano model's `next()`-per-row design has an overhead problem. For every single row, each operator has to call its child's `next()` through a generic interface (the CPU can't know in advance which code will run), check what kind of operator it is, and load that operator's bookkeeping — all to process one value. That fixed cost per row can be bigger than the actual work, like adding two numbers.
 
 ```diagram
    ROW-AT-A-TIME (Volcano)         VECTORIZED (batch-at-a-time)
@@ -164,7 +168,9 @@ The Volcano model's `next()`-per-row design has an overhead problem: for every s
                                    → data stays in L1/L2
 ```
 
-The gain is 10–100× on analytical scans, and it comes entirely from amortising interpreter overhead and giving the CPU a loop it can optimise. Combined with a [columnar layout](olap-columnar.html) — where a batch is a contiguous run of one column's values — it's the reason modern analytical engines (DuckDB, ClickHouse, Velox, Photon) are so much faster than traditional row engines on the same hardware.
+The three arrows on the right are what "a loop the CPU can optimise" means. **SIMD** instructions process 4–16 values in one instruction. The **branch predictor** (the CPU's guess about which way an `if` goes) is almost always right when it's the same loop over and over. And a batch is small enough to stay in the fastest **L1/L2 caches**, so the CPU isn't waiting on main memory.
+
+The gain is 10–100× on analytical scans. It comes entirely from spreading the fixed per-call cost of walking the operator tree (the "interpreter overhead" — the engine is effectively interpreting the plan) over 1,024 rows instead of one, and giving the CPU that kind of loop. Combined with a [columnar layout](olap-columnar.html) — where a batch is a contiguous run of one column's values — it's the reason modern analytical engines (DuckDB, ClickHouse, Velox, Photon) are so much faster than traditional row engines on the same hardware.
 
 **The other approach is compilation:** generate machine code for the specific query, eliminating the interpreter entirely. Faster still for long queries, but it pays a compile cost per query, so systems typically compile only when the query is expected to run long enough to earn it.
 

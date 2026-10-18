@@ -22,7 +22,7 @@ First, the vocabulary, because it's used loosely everywhere.
 - A **race** (or race condition) is when the result depends on which thread happens to get there first — and one of the possible orders is wrong.
 - An **invariant** is a rule that must always hold. "A seat has at most one owner" is an invariant. A race is only a bug because it breaks one.
 
-The difference between a vague answer ("I'd synchronise it") and a specific one ("the seat hold is a compare-and-set on the seat's status, so exactly one caller wins and the other gets `SeatUnavailable`") is a level.
+The difference between a vague answer ("I'd synchronise it") and a specific one ("the seat hold is a compare-and-set on the seat's status, so exactly one caller wins and the other gets `SeatUnavailable`") is often the difference between being levelled as junior and as SDE-2.
 
 ## The two-question drill
 
@@ -49,7 +49,7 @@ Only then pick a mechanism. Jumping to `synchronized` without naming the data is
 
 ## 1 · Unchangeable objects can't race
 
-Most of a good design is value objects, and a value object that never changes cannot be corrupted by two threads. Say this early and you've removed most of the surface before anyone asks:
+Most of a good design is value objects, and a value object that never changes cannot be corrupted by two threads — there's nothing for them to fight over. Say this early and you've ruled most of your classes out of the threading discussion before anyone asks:
 
 *"`Money`, `TimeSlot` and `Ticket` never change after they're created, so calculating a fee shares nothing. The only changing shared data here is spot occupancy and the ticket store."*
 
@@ -108,7 +108,7 @@ The collection equivalents matter just as much:
 | `HashMap` guarded by `synchronized` | `ConcurrentHashMap` | Readers don't block each other |
 | `map.get` then `map.put` | `putIfAbsent` / `computeIfAbsent` | The gap between the two *is* the bug |
 | `counter++` | `AtomicLong` | `++` is read, add, write — three steps, not one |
-| `ArrayList` of listeners | `CopyOnWriteArrayList` | Read constantly, written rarely |
+| `ArrayList` of listeners | `CopyOnWriteArrayList` | Each write copies the list, so a thread looping over it never sees it change mid-loop. Fine when it's read constantly and written rarely |
 
 :::trap Check-then-act is the bug you'll actually write
 ```java
@@ -123,7 +123,7 @@ Saying the phrase "check-then-act" out loud is a strong signal — it shows you 
 
 You need an actual lock when the rule spans **more than one object** — moving money between two accounts, moving a seat between two holds. Two things to get right.
 
-**Size.** A single lock on the whole car park means one car at a time, everywhere. Lock the individual spot instead. State the trade-off: *"one lock is obviously correct but serialises everything; per-spot locks give real concurrency and I don't need ordering between spots."*
+**Size.** A single lock on the whole car park means one car at a time, everywhere. Lock the individual spot instead. State the trade-off: *"one lock is obviously correct but makes every request wait in a single line; per-spot locks let cars at different spots proceed at the same time, and nothing needs one spot's change to happen before another's."*
 
 **Order, to avoid deadlock.** *Deadlock* is when two threads each hold something the other needs, so both wait forever. It needs two threads taking two locks in opposite orders. The standard fix is to always take them in the same order:
 
@@ -141,9 +141,16 @@ void transfer(Account from, Account to, Money amount) {
 }
 ```
 
-Worth knowing: deadlock needs four conditions at once (mutual exclusion, hold-and-wait, no preemption, circular wait), and **breaking any one is enough**. Ordering breaks circular wait; `tryLock` with a timeout breaks hold-and-wait.
+Worth knowing: deadlock needs four conditions at once, and **breaking any one is enough**:
 
-`ReentrantReadWriteLock` deserves a sentence when reads hugely outnumber writes: many readers at once, writers alone. The catch is that constant reading can starve writers.
+- **Mutual exclusion** — only one thread can hold the lock.
+- **Hold-and-wait** — a thread keeps the lock it has while waiting for another.
+- **No preemption** — nobody can take a lock away from the thread holding it.
+- **Circular wait** — A waits for B while B waits for A.
+
+Ordering breaks circular wait, because nobody can hold the "later" lock while waiting for an "earlier" one. `tryLock` with a timeout breaks hold-and-wait: a thread that can't get the second lock gives up and releases the first.
+
+`ReentrantReadWriteLock` deserves a sentence when reads hugely outnumber writes: many readers can hold it at once, but a writer must hold it alone. The catch is that constant reading can *starve* writers — if there's always at least one reader holding the lock, a writer may wait indefinitely.
 
 ## 5 · Push it into the database
 
@@ -152,7 +159,7 @@ When the interviewer says "but you have five servers", in-memory tricks stop wor
 - **Unique constraint** — the database rejects a second row for the same seat. Simple, correct, nothing extra to run.
 - **Conditional update** — `UPDATE seats SET status='HELD' WHERE id=? AND status='FREE'`, then check how many rows changed. This is compare-and-set, written in SQL. One row changed means you won.
 - **Optimistic locking** — a `version` column: `WHERE id=? AND version=?`, incremented on write. Zero rows means someone beat you; retry or fail.
-- **A distributed lock** (Redis, ZooKeeper) — only when the thing isn't a row you can conditionally update. Say the caveats: it needs an expiry, and the lease can run out mid-operation. See [Distributed Locks](../building-blocks/distributed-locks.html).
+- **A distributed lock** (Redis, ZooKeeper) — only when the thing isn't a row you can conditionally update. Say the caveats: it needs an expiry, so a crashed holder doesn't keep it forever. But that means your hold on the lock (the *lease*) can expire while you're still mid-operation — and another server can grab it and start working on the same thing. See [Distributed Locks](../building-blocks/distributed-locks.html).
 
 :::goat Prefer a conditional write to a lock — at both levels
 `compareAndSet` in memory and `UPDATE … WHERE status='FREE'` in a database are the same idea: **make the check and the change one operation, and let the loser find out by failing.**
@@ -169,7 +176,7 @@ It's cheaper than a lock, can't deadlock, and fails cleanly instead of hanging. 
 > "Mostly by needing only one lock. Where I need two — a transfer — I always take them in the same order by ID, and use `tryLock` with a timeout so the worst case is a failed operation rather than a stuck thread."
 
 **"Is your singleton thread-safe?"**
-> "The enum form is, and the class loader guarantees it. But I'd rather create one instance at startup and pass it in than use a static accessor — same single instance, testable, no global state."
+> "The enum form is — Java guarantees an enum's instance is created exactly once, even with many threads. But I'd rather create one instance at startup and pass it in than use a static accessor — same single instance, testable, no global state."
 
 **"How would you test this?"**
 > "A latch test: start N threads, hold them all at a `CountDownLatch`, release them together, all calling `book(seat)`. Assert exactly one success and N−1 failures, and that the seat ends up consistent. Run it a few thousand times, because a race that appears one time in fifty proves nothing in a single run."

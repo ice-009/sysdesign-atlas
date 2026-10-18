@@ -28,7 +28,7 @@ unlocks: Deciding between long context and retrieval on cost and quality grounds
    10× the context:     100× the attention work, 10× the memory
 ```
 
-Both matter, at different points. Memory binds first in serving, because it limits how many *concurrent* requests fit. Compute binds during prefill, because it sets time-to-first-token for a long prompt.
+Both matter, at different points. Memory is usually the first limit you hit in serving, because it caps how many *concurrent* requests fit on a GPU. Compute is the limit during prefill, because it sets time-to-first-token for a long prompt.
 
 :::derive What a million-token context actually costs
 ```
@@ -38,7 +38,8 @@ Both matter, at different points. Memory binds first in serving, because it limi
      per token = 2 × 80 × 8 × 128 × 1 byte  =  164 KB
      1,000,000 tokens × 164 KB  =  164 GB of KV cache
 
-     → for ONE request. Two 80 GB GPUs hold nothing else.
+     → for ONE request. That is more than two entire 80 GB
+       GPUs' worth of memory, before counting the weights.
 
    PREFILL COMPUTE (70B model, ~2 FLOP/param/token)
      2 × 70e9 × 1e6  =  1.4e17 FLOPs
@@ -53,7 +54,7 @@ Both matter, at different points. Memory binds first in serving, because it limi
 ```
 :::
 
-That arithmetic is why long-context pricing is superlinear, why providers meter cached versus uncached input separately, and why "we support 1M tokens" and "you should use 1M tokens" are entirely different claims.
+That arithmetic is why long-context pricing is superlinear (a prompt twice as long costs more than twice as much), why providers meter cached versus uncached input separately, and why "we support 1M tokens" and "you should use 1M tokens" are entirely different claims.
 
 ## How the model knows where a token is
 
@@ -66,7 +67,7 @@ Here's a fact that surprises people: attention has no inherent sense of order. S
 | **ALiBi** | Add a distance-proportional penalty to attention scores | Yes, gracefully |
 | **RoPE** | Rotate Q and K by an angle proportional to position | Yes, with adjustment — the modern default |
 
-**RoPE** (rotary position embedding) is what nearly everything uses. Rather than adding a position vector, it rotates the query and key vectors in 2D subspaces by an angle proportional to their position.
+**RoPE** (rotary position embedding) is what nearly everything uses. Rather than adding a position vector, it rotates the query and key vectors by an angle proportional to their position. Concretely, it treats each vector as a list of pairs of numbers, treats each pair as a point on a 2D plane, and rotates that point.
 
 ```diagram
    Rotate Q at position m by angle m·θ
@@ -79,8 +80,9 @@ Here's a fact that surprises people: attention has no inherent sense of order. S
                         RELATIVE distance only
 
    → The model learns "how far apart", not "which absolute slots".
-     Different frequencies θ across dimension pairs give it both
-     fine-grained local and coarse long-range position sense.
+     Each pair rotates at a different speed θ. Fast-rotating pairs
+     tell apart tokens 1 vs 2 positions away; slow ones tell apart
+     tokens 1,000 vs 2,000 away. Together: local AND long-range.
 ```
 
 The relative property is what makes extension possible at all: a model that only ever learned relative distances has some chance of generalising to distances it hasn't seen.
@@ -90,8 +92,8 @@ The relative property is what makes extension possible at all: a model that only
 You rarely retrain from scratch to get longer context. Three techniques, in increasing sophistication:
 
 - **Position interpolation.** Scale positions down so 8,000 tokens map into the 4,000-position range the model was trained on. Works, but compresses local resolution — the model becomes slightly worse at fine-grained nearby relationships.
-- **NTK-aware scaling.** Scale the *frequencies* rather than the positions, and scale high-frequency (local) and low-frequency (global) components differently. Preserves local precision while extending range.
-- **YaRN.** A refined frequency-scaling scheme plus a temperature correction on attention. The current standard for extending RoPE models, and it works with a short fine-tune on long sequences rather than full retraining.
+- **NTK-aware scaling.** Change the rotation *speeds* rather than the positions. Leave the fast-rotating pairs (which track nearby tokens) almost alone, and slow down the slow-rotating pairs (which track long distances) so they cover the longer range. Preserves local precision while extending range.
+- **YaRN.** A refined version of that speed-scaling, plus a temperature correction — a small rescaling of attention scores so attention doesn't spread too thinly over the much longer sequence. The current standard for extending RoPE models, and it works with a short fine-tune on long sequences rather than full retraining.
 
 All of them need some fine-tuning on long data to work well. **None of them make the quadratic attention cost go away** — they change what the model can meaningfully use, not what it costs to run.
 
@@ -110,9 +112,9 @@ If full attention is quadratic, attend to less.
                                            "sink" tokens
 ```
 
-**Attention sinks** are the surprising and important detail. When a sliding window evicts the earliest tokens, model quality collapses — far more than the lost information should account for. The cause: the model has learned to dump excess attention probability onto the first few tokens, which act as a no-op sink because softmax must sum to one. Remove them and the attention distribution is forced onto tokens that don't deserve it.
+**Attention sinks** are the surprising and important detail. When a sliding window evicts the earliest tokens, model quality collapses — far more than the lost information should account for. The cause is softmax, which forces each token's attention weights to add up to exactly 1 — even when nothing in the context is relevant. During training the model learned to park that leftover attention on the first few tokens, which contribute almost nothing to the output: a harmless "sink". Remove those tokens and the leftover attention has to land on real tokens that don't deserve it, distorting the output.
 
-Keeping four initial tokens permanently, plus a sliding window, restores quality almost entirely (StreamingLLM). It's an excellent example of an emergent behaviour that only shows up as a systems constraint.
+Keeping four initial tokens permanently, plus a sliding window, restores quality almost entirely (StreamingLLM). It's an excellent example of an emergent behaviour — something nobody designed, which the model picked up in training — that ends up dictating how you must build the cache.
 
 **Hybrid layer stacks** are where production models landed: alternate a few full-attention layers with many sliding-window layers. You get long-range capability from the full layers and linear-ish cost from the rest, with the KV cache for windowed layers bounded by the window rather than the sequence.
 
@@ -163,7 +165,7 @@ A model advertising 200K tokens does not use all 200K equally well.
 
 **Needle-in-a-haystack passes, reasoning fails.** Finding one distinctive fact in a long context is much easier than combining five facts scattered across it. Benchmarks that only test retrieval overstate usable context length considerably.
 
-**Distraction.** Irrelevant content in the window measurably degrades answers, even when the relevant content is present. More context is not monotonically better — a precise 4,000-token prompt often beats a 100,000-token one containing the same information plus noise.
+**Distraction.** Irrelevant content in the window measurably degrades answers, even when the relevant content is present. More context does not always help — a precise 4,000-token prompt often beats a 100,000-token one containing the same information plus noise.
 
 :::trap "Bigger context window means I don't need retrieval"
 Three separate reasons this doesn't hold:

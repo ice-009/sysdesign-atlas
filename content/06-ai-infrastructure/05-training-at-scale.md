@@ -66,11 +66,11 @@ A checkpoint must capture everything needed to resume bit-identically: model wei
 
 Three techniques make this tractable, and production runs use all three:
 
-**Sharded checkpointing.** Each rank writes only its own shard, in parallel, to separate objects. With 1,024 ranks writing simultaneously, aggregate bandwidth is enormous and wall-clock time collapses. Requires the loader to handle resharding when you resume on a different topology.
+**Sharded checkpointing.** Each rank writes only its own shard, in parallel, to separate objects. With 1,024 ranks writing simultaneously, aggregate bandwidth is enormous and wall-clock time collapses. The catch: if you resume on a different number of GPUs — say 960 after losing a few nodes — the 1,024 saved pieces no longer match one-to-one, so the loading code must re-split ("reshard") them to fit the new layout.
 
 **Asynchronous checkpointing.** Copy the state to CPU memory quickly (fast — it's a device-to-host transfer), then write to storage in the background while training continues. Training pauses for the copy, not for the upload.
 
-**Tiered frequency.** Frequent lightweight checkpoints to fast local NVMe; occasional full checkpoints to durable object storage. Local recovers a node fault in seconds; remote survives losing the rack.
+**Tiered frequency.** Frequent lightweight checkpoints to fast local NVMe (SSDs inside the servers); occasional full checkpoints to durable object storage. The local copy reloads in seconds after a typical single-node fault. The remote copy is slower to restore but survives bigger disasters, like losing a whole rack along with its local disks.
 
 ```diagram
    Checkpoint interval versus expected loss:
@@ -97,8 +97,8 @@ Manual restart is not viable at twice-a-day failure rates. The recovery path mus
   "caption": "Every step here must be automatic. Any human in the loop costs hours per failure.",
   "steps": [
     { "label": "Detect", "sub": "NCCL timeout, health probe, or heartbeat loss", "accent": "#fb7185" },
-    { "label": "Isolate", "sub": "cordon the bad node, drain it from the pool", "accent": "#fbbf24" },
-    { "label": "Reconfigure", "sub": "reform process groups on healthy nodes", "accent": "#a78bfa" },
+    { "label": "Isolate", "sub": "cordon the bad node (no new work is placed on it), remove it from the pool", "accent": "#fbbf24" },
+    { "label": "Reconfigure", "sub": "rebuild the groups of ranks that communicate, using only healthy nodes", "accent": "#a78bfa" },
     { "label": "Restore", "sub": "load the last checkpoint, reshard if topology changed", "accent": "#38bdf8" },
     { "label": "Resume", "sub": "reposition the data loader, continue", "accent": "#4ade80" }
   ]
@@ -109,8 +109,8 @@ The subtle requirements:
 
 - **Spare capacity.** Hold 2–5% of nodes idle so a replacement is available immediately rather than waiting on a provisioning queue.
 - **Health checks that run before the job does.** A GPU with correctable ECC errors climbing, a link negotiating at half rate, thermal throttling — catch these at allocation time, not three hours into a run.
-- **Data loader position must be checkpointed.** Resuming and replaying the same data is a correctness bug that shows up as subtly worse convergence and is very hard to diagnose.
-- **Global batch size should stay constant** across a topology change, or your learning-rate schedule no longer matches the run. Adjust gradient accumulation to compensate for fewer data-parallel ranks.
+- **Data loader position must be checkpointed.** If you restart the data from the beginning instead, the model sees some examples twice and others never. That is a correctness bug that shows up only as subtly worse convergence, and it is very hard to diagnose.
+- **Global batch size should stay constant** across a topology change, or your learning-rate schedule (tuned for that batch size) no longer matches the run. Adjust gradient accumulation to compensate: if you drop from 64 data-parallel ranks to 32, have each rank accumulate twice as many micro-batches before each update.
 
 :::trap Silent data corruption is the failure you'll miss
 GPUs occasionally produce wrong results without any error at all — a faulty memory cell whose error-correction misses it, a marginal chip running hot. Nothing throws, nothing logs. The gradients are simply wrong, and training quietly absorbs them.
@@ -180,10 +180,10 @@ Detection requires **per-rank step-time distributions**, not averages. A histogr
 Fully deterministic large-scale training is achievable but expensive:
 
 - Seed every RNG, per rank, and checkpoint the RNG states.
-- Use deterministic kernel implementations — several fast reductions are nondeterministic because floating-point addition isn't associative.
+- Use deterministic kernel implementations. Floating-point addition isn't associative — `(a + b) + c` can differ from `a + (b + c)` in the last bits. Several fast GPU kernels sum numbers in whatever order threads happen to finish, so the result changes slightly from run to run.
 - Fix the data order, and checkpoint the loader's position.
 - Pin library and driver versions.
-- Keep the topology identical on resume, since collective algorithms depend on it.
+- Keep the topology identical on resume. A different GPU count or layout changes the order in which collectives add things up, which (for the same reason) changes the result.
 
 The cost is typically 5–15% throughput. Most production runs accept nondeterminism and rely on statistical reproducibility — two runs converge to similar quality without being bit-identical.
 
@@ -194,14 +194,14 @@ The cost is typically 5–15% throughput. Most production runs accept nondetermi
 | Signal | Why | Alert on |
 |---|---|---|
 | Loss and gradient norm | Divergence, instability | Spike, NaN, or a sustained rise |
-| Per-rank step time | Stragglers | p99/p50 ratio above ~1.15 |
+| Per-rank step time | Stragglers | p99/p50 ratio above ~1.15 (slowest ranks 15%+ slower than the median) |
 | MFU | Efficiency regressions | Sustained drop below baseline |
 | Tokens/second | Progress against schedule | Behind projected completion |
 | GPU temperature, power, ECC | Impending hardware failure | Correctable ECC rate climbing |
 | NCCL collective time | Fabric degradation | Time above expected for the message size |
 | Checkpoint write duration | Storage degradation | Growing trend |
 
-**The loss curve is the primary signal** and should be watched by a human at least daily. Loss spikes are normal in large runs; the question is whether it recovers within a few hundred steps. If not, the standard playbook is to roll back to a checkpoint before the spike, skip the data batches involved, and resume — data quality issues are a common cause.
+**The loss curve is the primary signal** and should be watched by a human at least daily. Loss spikes are normal in large runs; the question is whether the loss comes back down within a few hundred steps. If not, the standard playbook is to roll back to a checkpoint before the spike, skip the data batches involved, and resume — data quality issues are a common cause.
 
 :::exercise Plan for failure
 Train a 100B model on 2,000 GPUs (250 nodes) for 45 days. Node MTBF 50,000 hours. Checkpoint is 1.4 TB; storage sustains 20 GB/s aggregate.
