@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { prisma } from '@/lib/prisma';
 import { auth } from '@/lib/auth';
@@ -74,7 +75,7 @@ export default async function AccountPage() {
               Signed-in devices
             </h2>
             <p className="mt-1 text-[13.5px]" style={{ color: 'var(--text-dim)' }}>
-              The offline iPad edition syncs highlights, ink and progress through these. Revoking one
+              The offline <Link href="/get-app" className="underline underline-offset-2">Atlas app</Link> syncs highlights, ink and progress through these. Revoking one
               signs that device out; its marks stay on the device until it signs in again.
             </p>
             <ul className="mt-4 grid gap-2">

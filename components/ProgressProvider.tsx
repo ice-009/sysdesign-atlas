@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useSession } from 'next-auth/react';
 
 export type ProgressRow = { completed: boolean; confidence: number; timeSpent: number };
@@ -48,20 +48,29 @@ export function ProgressProvider({
   const [pace, setPace] = useState<Pace | null>(null);
   const [ready, setReady] = useState(false);
 
+  // When this tab last wrote something; a refresh landing right after a write
+  // could carry the server's pre-write copy and undo the optimistic update.
+  const lastWrite = useRef(0);
+
+  const fetchServer = useCallback(async () => {
+    const [p, b] = await Promise.all([
+      fetch('/api/progress').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/bookmarks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]);
+    return { p, b };
+  }, []);
+
   // Signed in → server is the source of truth. Signed out → localStorage,
   // so the app still works before someone creates an account.
   useEffect(() => {
     let cancelled = false;
     async function load() {
       if (signedIn) {
-        const [p, b] = await Promise.all([
-          fetch('/api/progress').then((r) => r.json()).catch(() => ({ progress: {} })),
-          fetch('/api/bookmarks').then((r) => r.json()).catch(() => ({ bookmarks: [] })),
-        ]);
+        const { p, b } = await fetchServer();
         if (cancelled) return;
-        setProgress(p.progress ?? {});
-        setPace(p.pace ?? null);
-        setBookmarks(new Set(b.bookmarks ?? []));
+        setProgress(p?.progress ?? {});
+        setPace(p?.pace ?? null);
+        setBookmarks(new Set(b?.bookmarks ?? []));
       } else if (status === 'unauthenticated') {
         try {
           const saved: Record<string, Partial<ProgressRow>> = JSON.parse(
@@ -81,7 +90,40 @@ export function ProgressProvider({
     return () => {
       cancelled = true;
     };
-  }, [signedIn, status]);
+  }, [signedIn, status, fetchServer]);
+
+  /* Marks made in the Mac or iPad app reach the server through their sync,
+     so pick them up when you come back to this tab, and now and then while
+     it's open. A failed fetch leaves what's on screen alone. */
+  useEffect(() => {
+    if (!signedIn) return;
+    let last = Date.now();
+    let busy = false;
+    const refresh = async () => {
+      if (busy || document.visibilityState !== 'visible') return;
+      if (Date.now() - last < 10_000 || Date.now() - lastWrite.current < 5_000) return;
+      busy = true;
+      last = Date.now();
+      try {
+        const { p, b } = await fetchServer();
+        if (Date.now() - lastWrite.current < 5_000) return;
+        if (p?.progress) setProgress(p.progress);
+        if (p && 'pace' in p) setPace(p.pace ?? null);
+        if (b?.bookmarks) setBookmarks(new Set(b.bookmarks));
+      } finally {
+        busy = false;
+      }
+    };
+    const onVis = () => document.visibilityState === 'visible' && refresh();
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', onVis);
+    const id = window.setInterval(refresh, 90_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearInterval(id);
+    };
+  }, [signedIn, fetchServer]);
 
   const persistGuest = useCallback((next: Map_) => {
     try {
@@ -98,6 +140,7 @@ export function ProgressProvider({
         return next;
       });
       if (signedIn) {
+        lastWrite.current = Date.now();
         // Optimistic — the UI already moved. A failure just means it retries next visit.
         fetch('/api/progress', {
           method: 'POST',
@@ -122,6 +165,7 @@ export function ProgressProvider({
         return next;
       });
       if (signedIn) {
+        lastWrite.current = Date.now();
         fetch('/api/progress', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -155,6 +199,7 @@ export function ProgressProvider({
           return next;
         });
         if (signedIn) {
+          lastWrite.current = Date.now();
           fetch('/api/bookmarks', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

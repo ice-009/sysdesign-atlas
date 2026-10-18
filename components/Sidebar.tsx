@@ -8,18 +8,65 @@ import { useProgress } from './ProgressProvider';
 import { SectionIcon, IconChevron, IconX } from './Icons';
 
 type S = { slug: string; title: string; accent: string; icon: string; group: string };
+
+const OPEN_KEY = 'sd.sidebar.open';
+const HIDDEN_KEY = 'sd.sidebar.hidden';
+
+/* Hiding the sidebar is an attribute on <html> (set before paint by the
+   layout's init script) so a hidden sidebar never flashes in on load. */
+export function toggleDesktopSidebar() {
+  const root = document.documentElement;
+  const hide = root.dataset.sidebar !== 'hidden';
+  if (hide) root.dataset.sidebar = 'hidden';
+  else delete root.dataset.sidebar;
+  try {
+    localStorage.setItem(HIDDEN_KEY, hide ? '1' : '0');
+  } catch {}
+}
 type T = { slug: string; title: string; href: string; section: string };
 
 export default function Sidebar({ sections, topics }: { sections: S[]; topics: T[] }) {
   const pathname = usePathname();
   const { progress, total, done } = useProgress();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  /* Which sections you opened or closed yourself. A section you haven't
+     touched is open only while you're reading in it, so the sidebar shows
+     where you are instead of all 165 topics at once. */
+  const [openSecs, setOpenSecs] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      setOpenSecs(JSON.parse(localStorage.getItem(OPEN_KEY) ?? '{}') ?? {});
+    } catch {}
+  }, []);
+
+  const setSec = (slug: string, on: boolean) =>
+    setOpenSecs((m) => {
+      const next = { ...m, [slug]: on };
+      try {
+        localStorage.setItem(OPEN_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
 
   useEffect(() => {
     const open = () => setMobileOpen(true);
     window.addEventListener('sd:nav-open', open);
     return () => window.removeEventListener('sd:nav-open', open);
+  }, []);
+
+  // \ shows and hides the sidebar on a laptop, like the button in the top bar.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const typing = !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
+      if (typing || e.metaKey || e.ctrlKey || e.altKey || e.key !== '\\') return;
+      e.preventDefault();
+      if (window.matchMedia('(min-width: 1024px)').matches) toggleDesktopSidebar();
+      else setMobileOpen((o) => !o);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   useEffect(() => setMobileOpen(false), [pathname]);
@@ -56,7 +103,8 @@ export default function Sidebar({ sections, topics }: { sections: S[]; topics: T
 
       {sections.map((s, i) => {
         const items = topics.filter((t) => t.section === s.slug);
-        const isCollapsed = collapsed[s.slug] && !items.some((t) => t.href === pathname);
+        const here = pathname === `/learn/${s.slug}` || items.some((t) => t.href === pathname);
+        const isCollapsed = !(openSecs[s.slug] ?? here);
         const secDone = items.filter((t) => progress[t.slug]?.completed).length;
         // Eleven sections is a lot to scan; group headers give the eye anchors.
         const startsGroup = i === 0 || sections[i - 1].group !== s.group;
@@ -72,7 +120,8 @@ export default function Sidebar({ sections, topics }: { sections: S[]; topics: T
               </div>
             )}
             <button
-              onClick={() => setCollapsed((c) => ({ ...c, [s.slug]: !c[s.slug] }))}
+              onClick={() => setSec(s.slug, isCollapsed)}
+              aria-expanded={!isCollapsed}
               className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--bg-inset)]"
             >
               <motion.span animate={{ rotate: isCollapsed ? 0 : 90 }} transition={{ duration: 0.18 }}>
@@ -109,7 +158,7 @@ export default function Sidebar({ sections, topics }: { sections: S[]; topics: T
                       <li key={t.slug}>
                         <Link
                           href={t.href}
-                          className="flex items-center gap-2 rounded-lg px-2 py-[5px] text-[13px] leading-snug transition-colors"
+                          className="flex items-center gap-2 rounded-lg px-2 py-[5px] text-[13px] leading-snug transition-colors hover:bg-[var(--bg-inset)] hover:text-[var(--text)]"
                           style={{
                             background: active ? 'color-mix(in srgb, var(--accent) 11%, transparent)' : undefined,
                             color: active

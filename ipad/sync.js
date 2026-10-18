@@ -56,7 +56,7 @@
   function status() {
     if (!st.token) {
       return st.pending
-        ? { dot: 'wait', text: `${st.pending} change${st.pending === 1 ? '' : 's'} on this iPad only · sign in to back up` }
+        ? { dot: 'wait', text: `${st.pending} change${st.pending === 1 ? '' : 's'} on this device only · sign in to back up` }
         : { dot: '', text: 'Not backed up · sign in to sync' };
     }
     if (st.busy) return { dot: 'busy', text: st.pending ? `Syncing ${st.pending} change${st.pending === 1 ? '' : 's'}…` : 'Syncing…' };
@@ -101,10 +101,19 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && st.token) schedule(600);
   });
+  // On a Mac the app is a window beside others: clicking back into it is
+  // the moment you'd expect to see what you just did on the iPad or website.
+  window.addEventListener('focus', () => {
+    if (st.token && Date.now() - st.lastSync > 15 * 1000) schedule(400);
+  });
+  // While it's on screen, pull about once a minute so another device's marks
+  // show up without a relaunch; in the background, only push the backlog.
   setInterval(() => {
-    if (st.token && (st.pending || Date.now() - st.lastSync > 5 * 60 * 1000)) syncNow();
+    const onScreen = document.visibilityState === 'visible';
+    const stale = Date.now() - st.lastSync > (onScreen ? 55 * 1000 : 5 * 60 * 1000);
+    if (st.token && navigator.onLine && (st.pending || stale)) syncNow();
     else paint(); // keeps "2 min ago" honest
-  }, 120 * 1000);
+  }, 60 * 1000);
 
   // Every local change (marks, progress) lands in the outbox via the store.
   Store.subscribe((records, origin) => {
@@ -213,7 +222,7 @@
         const batch = takeBatch(await Store.outbox());
         const res = await post('/sync', { cursor: st.cursor, changes: batch.map(toWire) });
         if (res.status === 401) {
-          await forgetToken('This iPad was signed out of your account. Sign in again to keep syncing — nothing on the iPad was lost.');
+          await forgetToken('This device was signed out of your account. Sign in again to keep syncing — nothing on it was lost.');
           return;
         }
         if (res.status === 409) continue; // first-sync race on the server; just go again
@@ -269,7 +278,7 @@
     // Marks made under a different account are never merged silently.
     if (st.account && st.account !== body.email) {
       const move = confirm(
-        `This iPad's marks and progress were last synced with ${st.account}.\n\nAdd them to ${body.email} as well?`
+        `This device's marks and progress were last synced with ${st.account}.\n\nAdd them to ${body.email} as well?`
       );
       if (!move) {
         await post('/session', null, 'DELETE').catch(() => {});
@@ -295,7 +304,7 @@
 
   async function signOut() {
     await post('/session', null, 'DELETE').catch(() => {});
-    await forgetToken('Signed out. Your marks are still on this iPad.');
+    await forgetToken('Signed out. Your marks are still on this device.');
   }
 
   // Signing in to a different account: everything on this iPad goes up to
@@ -307,7 +316,8 @@
   function deviceName() {
     const ua = navigator.userAgent;
     const ipad = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-    return `${ipad ? 'iPad' : 'Browser'} · Atlas offline edition`;
+    const kind = ipad ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : 'Browser';
+    return `${kind} · Atlas offline edition`;
   }
 
   /* ---------- Settings → Sync & backup ---------- */
@@ -358,7 +368,7 @@
       <div class="list">
         <div class="set-row"><div><b>Signed in as ${esc(st.email)}</b><small id="atlas-sync-line">${esc(s.text)}</small></div>
           <button class="btn small" type="button" data-sync-act="now">Sync now</button></div>
-        <div class="set-row"><div><b>Sign out</b><small>Your marks and progress stay on this iPad. Nothing is deleted.</small></div>
+        <div class="set-row"><div><b>Sign out</b><small>Your marks and progress stay on this device. Nothing is deleted.</small></div>
           <button class="btn small" type="button" data-sync-act="signout">Sign out</button></div>
       </div></section>`;
   }

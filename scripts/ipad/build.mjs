@@ -248,7 +248,7 @@ emit(
     {
       name: 'SysDesign Atlas',
       short_name: 'Atlas',
-      description: 'The full systems curriculum, readable offline.',
+      description: 'The full system design and AI infrastructure curriculum — readable offline, with spaced review.',
       id: './',
       start_url: './index.html',
       scope: './',
@@ -260,7 +260,18 @@ emit(
         { src: 'icons/icon-180.png', sizes: '180x180', type: 'image/png' },
         { src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
         { src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
-        { src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        // Maskable icons keep the logo inside the safe zone so Android's
+        // circle, squircle and teardrop masks never clip it.
+        { src: 'icons/icon-maskable-192.png', sizes: '192x192', type: 'image/png', purpose: 'maskable' },
+        { src: 'icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+      categories: ['education'],
+      lang: 'en',
+      // Long-press the home screen icon (Android, desktop) to jump straight in.
+      shortcuts: [
+        { name: 'Review due cards', short_name: 'Review', url: './index.html#/review', icons: [{ src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png' }] },
+        { name: "Today's plan", short_name: 'Plan', url: './index.html#/plan', icons: [{ src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png' }] },
+        { name: 'Library — bookmarks and notes', short_name: 'Library', url: './index.html#/library', icons: [{ src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png' }] },
       ],
     },
     null,

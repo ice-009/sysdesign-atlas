@@ -218,6 +218,35 @@ export const IconBook = ({ size = 20, className, strokeWidth }: P) => (
   </svg>
 );
 
+export const IconPhone = ({ size = 20, className, strokeWidth }: P) => (
+  <svg {...base(size, className, strokeWidth)}>
+    <rect x="6.5" y="2.5" width="11" height="19" rx="2.5" />
+    <path d="M10.5 18.5h3" />
+  </svg>
+);
+
+export const IconShare = ({ size = 20, className, strokeWidth }: P) => (
+  <svg {...base(size, className, strokeWidth)}>
+    <path d="M12 3.5v11M8 7.5l4-4 4 4" />
+    <path d="M8.5 10.5H6.5a1.5 1.5 0 0 0-1.5 1.5v7a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-7a1.5 1.5 0 0 0-1.5-1.5h-2" />
+  </svg>
+);
+
+export const IconMonitor = ({ size = 20, className, strokeWidth }: P) => (
+  <svg {...base(size, className, strokeWidth)}>
+    <rect x="3" y="4" width="18" height="12.5" rx="2" />
+    <path d="M9 20.5h6M12 16.5v4" />
+  </svg>
+);
+
+export const IconWifiOff = ({ size = 20, className, strokeWidth }: P) => (
+  <svg {...base(size, className, strokeWidth)}>
+    <path d="M3.5 3.5l17 17" />
+    <path d="M8.6 13.4a5 5 0 0 1 5.3-1M5.2 10a10 10 0 0 1 3.5-2.2M12 7a10 10 0 0 1 6.8 3" />
+    <path d="M12 18.5h.01" />
+  </svg>
+);
+
 const MAP = {
   compass: IconCompass,
   atom: IconAtom,

@@ -5,8 +5,9 @@ import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import { motion } from 'motion/react';
-import { IconSearch, IconSun, IconMoon, IconMenu } from './Icons';
+import { IconSearch, IconSun, IconMoon, IconMenu, IconPhone } from './Icons';
 import UserMenu from './UserMenu';
+import { toggleDesktopSidebar } from './Sidebar';
 
 function useTheme() {
   const [dark, setDark] = useState(true);
@@ -29,7 +30,12 @@ export default function TopBar() {
 
   const openSearch = () =>
     window.dispatchEvent(new CustomEvent('sd:search-open'));
-  const openNav = () => window.dispatchEvent(new CustomEvent('sd:nav-open'));
+  // On a laptop the sidebar is pinned, so the same button hides and shows it.
+  const openNav = () => {
+    if (window.matchMedia('(min-width: 1024px)').matches) toggleDesktopSidebar();
+    else window.dispatchEvent(new CustomEvent('sd:nav-open'));
+  };
+  const onLearn = pathname.startsWith('/learn');
 
   const isAdmin = (session?.user as { role?: string } | undefined)?.role === 'ADMIN';
 
@@ -38,7 +44,8 @@ export default function TopBar() {
     { href: '/path', label: 'Path' },
     { href: '/dashboard', label: 'Dashboard' },
     { href: '/practice', label: 'Drills' },
-    { href: '/pricing', label: 'Pricing' },
+    // Signed in, everything is already unlocked — Pricing is just noise.
+    ...(session ? [] : [{ href: '/pricing', label: 'Pricing' }]),
     ...(isAdmin ? [{ href: '/admin', label: 'Admin' }] : []),
   ];
 
@@ -47,9 +54,10 @@ export default function TopBar() {
       <div className="mx-auto flex h-14 max-w-[1600px] items-center gap-3 px-4">
         <button
           onClick={openNav}
-          className="grid h-9 w-9 place-items-center rounded-lg border lg:hidden"
+          className={`grid h-9 w-9 place-items-center rounded-lg border transition-colors hover:bg-[var(--bg-inset)] ${onLearn ? '' : 'lg:hidden'}`}
           style={{ borderColor: 'var(--border)', color: 'var(--text-soft)' }}
-          aria-label="Open navigation"
+          aria-label="Show or hide the curriculum"
+          title={'Show or hide the curriculum (\\)'}
         >
           <IconMenu size={17} />
         </button>
@@ -83,8 +91,9 @@ export default function TopBar() {
               <Link
                 key={l.href}
                 href={l.href}
-                className="relative rounded-lg px-3 py-1.5 text-[13.5px] font-medium transition-colors"
-                style={{ color: active ? 'var(--text)' : 'var(--text-dim)' }}
+                className={`relative rounded-lg px-3 py-1.5 text-[13.5px] font-medium transition-colors ${
+                  active ? 'text-[var(--text)]' : 'text-[var(--text-dim)] hover:text-[var(--text)]'
+                }`}
               >
                 {active && (
                   <motion.span
@@ -120,6 +129,21 @@ export default function TopBar() {
             ⌘K
           </kbd>
         </button>
+
+        <Link
+          href="/get-app"
+          className="flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] font-medium transition-colors"
+          style={{
+            borderColor: pathname.startsWith('/get-app') ? 'var(--border-strong)' : 'var(--border)',
+            background: pathname.startsWith('/get-app') ? 'var(--bg-inset)' : 'var(--bg-soft)',
+            color: pathname.startsWith('/get-app') ? 'var(--text)' : 'var(--text-soft)',
+          }}
+          aria-label="Get the app"
+          title="Get the app"
+        >
+          <IconPhone size={15} />
+          <span className="hidden xl:inline">Get the app</span>
+        </Link>
 
         <button
           onClick={toggle}

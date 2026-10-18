@@ -271,7 +271,7 @@
     D.secmeta[topic.slug] = meta;
     save('secmeta');
     if (first && meta.total) carryOver(topic.slug, sections, meta);
-    visit = { slug: topic.slug, t: topic, sections, secs: 0, read: new Set(), start: Date.now(), marks: new Set(), hl: 0, sc: 0, prompted: false };
+    visit = { slug: topic.slug, t: topic, sections, secs: 0, read: new Set(), start: Date.now(), marks: new Set(), hl: 0, prompted: false };
     paintRecap(topic);
   }
 
@@ -282,7 +282,7 @@
     reviewing = null;
     flushSectime();
     if (v.secs >= 30) {
-      D.sessions.unshift({ slug: v.slug, start: v.start, secs: v.secs, read: v.read.size, hl: v.hl, sc: v.sc });
+      D.sessions.unshift({ slug: v.slug, start: v.start, secs: v.secs, read: v.read.size, hl: v.hl });
       D.sessions = D.sessions.slice(0, 100);
       save('sessions');
     }
@@ -290,7 +290,6 @@
       const bits = [`${fmtMin(v.secs / 60)} on ${v.t.title}`];
       if (v.read.size) bits.push(`${plural(v.read.size, 'section')} read`);
       if (v.hl) bits.push(plural(v.hl, 'highlight'));
-      if (v.sc) bits.push(`${plural(v.sc, 'stroke')} of scribbles`);
       Atlas.toast(bits.join(' · '), { ms: 5000 });
     }
   }
@@ -348,9 +347,6 @@
           if (r.kind === 'highlight') {
             visit.marks.add(r.id);
             visit.hl++;
-          } else if (r.kind === 'stroke' && r.data && r.data.a && r.data.a.t === 'c') {
-            visit.marks.add(r.id);
-            visit.sc++;
           }
         }
       }
@@ -416,7 +412,7 @@
       .map(({ t, r }) => ({ t, due: r.due, label: isDue(t.slug) ? (r.due < startOfDay(Date.now()) ? 'Overdue' : 'Due today') : relDay(r.due), sub: `${RATING[Atlas.confOf(t.slug)] || ''}` }));
   }
 
-  /* A recap above a topic that is due: your highlights, note and scribbles
+  /* A recap above a topic that is due: your highlights and note
      first, then rate how well you remembered it. */
   async function paintRecap(topic) {
     const slot = view.querySelector('[data-slot="recap"]');
@@ -429,7 +425,6 @@
     const recs = Store ? await Store.byTopic(topic.slug).catch(() => []) : [];
     if (!visit || visit.slug !== topic.slug) return;
     const hls = recs.filter((r) => r.kind === 'highlight' && !r.deleted && r.data && r.data.a).sort((a, b) => a.data.a.s - b.data.a.s).slice(0, 8);
-    const boxes = recs.filter((r) => r.kind === 'card' && !r.deleted).length;
     const note = Atlas.noteOf(topic.slug).trim();
     const r = D.review[topic.slug];
     const ago = Math.max(0, Math.round((Date.now() - (r.last || Date.now())) / DAY));
@@ -441,8 +436,7 @@
       </div>
       ${hls.length ? `<ul class="recap-hl">${hls.map((h) => `<li class="hl-${esc(h.data.c)}"><span>${esc(h.data.a.q)}</span>${h.data.n ? `<em>${esc(h.data.n)}</em>` : ''}</li>`).join('')}</ul>` : ''}
       ${note ? `<div class="recap-note"><b>Your note</b><p>${esc(note)}</p></div>` : ''}
-      ${boxes ? `<p class="recap-meta">${plural(boxes, 'scribble box')} further down the page.</p>` : ''}
-      ${!hls.length && !note && !boxes ? '<p class="recap-meta">No highlights or notes on this one yet. Skim the headings and see how much comes back.</p>' : ''}
+      ${!hls.length && !note ? '<p class="recap-meta">No highlights or notes on this one yet. Skim the headings and see how much comes back.</p>' : ''}
       <div class="recap-rate"><span>How well do you remember it?</span><div class="seg">${[1, 2, 3]
         .map((v) => `<button type="button" data-recap="${v}">${RATING[v]}</button>`)
         .join('')}</div></div>
@@ -696,7 +690,6 @@
             const bits = [fmtMin(s.secs / 60)];
             if (s.read) bits.push(`${plural(s.read, 'section')} read`);
             if (s.hl) bits.push(plural(s.hl, 'highlight'));
-            if (s.sc) bits.push(`${plural(s.sc, 'stroke')} of scribbles`);
             return `<a class="row-link" href="${Atlas.topicHref(t)}" style="--a:${Atlas.section(t.section).accent}"><div class="row-main"><b>${esc(t.title)}</b><small>${new Date(s.start).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} · ${bits.join(' · ')}</small></div></a>`;
           })
           .join('')}</div>` : '<div class="empty">Sessions show up here after you spend a little time on a topic.</div>'}

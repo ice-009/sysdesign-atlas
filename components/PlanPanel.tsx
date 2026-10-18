@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import Reveal from './Reveal';
 import { IconCheck, IconChevron } from './Icons';
@@ -62,7 +62,36 @@ export default function PlanPanel({ initialStates, initialSettings }: { initialS
 
   const s = useMemo(() => (today ? schedule(plan, states, today, settings) : null), [states, today, settings]);
 
+  // Ticks made in the Mac or iPad app land in the sync log; show them when
+  // you come back to this tab instead of only on a reload.
+  const lastTick = useRef(0);
+  useEffect(() => {
+    let last = Date.now();
+    const refresh = async () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 10_000) return;
+      if (Date.now() - lastTick.current < 5_000) return;
+      last = Date.now();
+      try {
+        const res = await fetch('/api/prep');
+        if (!res.ok) return;
+        const data = (await res.json()) as { states?: States };
+        if (data.states && Date.now() - lastTick.current >= 5_000) setStates(data.states);
+      } catch {
+        /* offline: keep what's on screen */
+      }
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    const id = setInterval(refresh, 90_000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      clearInterval(id);
+    };
+  }, []);
+
   async function toggle(e: Entry) {
+    lastTick.current = Date.now();
     const prev = states[e.item.id];
     const done = e.state.s === 'done';
     const next: ItemState = done ? { ...e.state, s: '', at: undefined } : { ...e.state, s: 'done', at: Date.now() };
@@ -267,8 +296,8 @@ export default function PlanPanel({ initialStates, initialSettings }: { initialS
         )}
 
         <p className="mt-5 text-[12px]" style={{ color: 'var(--text-dim)' }}>
-          From the HLD and LLD tabs of your switch-prep tracker. The full plan — catch-up choices, days off, notes, timers — is on the iPad
-          app’s Plan page; ticks sync both ways.
+          From the HLD and LLD tabs of your switch-prep tracker. The full plan — catch-up choices, days off, notes, timers — is on the{' '}
+          <Link href="/get-app" className="underline underline-offset-2">Atlas app</Link>’s Plan page; ticks sync both ways.
         </p>
       </section>
     </Reveal>

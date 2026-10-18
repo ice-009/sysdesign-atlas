@@ -808,6 +808,16 @@ body {
   :root { --prose-size: 17.5px; }
 }
 
+/* ---------- sidebar hidden (laptop) ---------- */
+
+/* The \ key or the top-bar button tucks the curriculum away on a laptop so
+   the article gets the room; the drawer below lg is unaffected. */
+@media (min-width: 1024px) {
+  html[data-sidebar='hidden'] [data-chrome='sidebar'] {
+    display: none;
+  }
+}
+
 /* ---------- focus mode ---------- */
 
 /* Chrome fades out rather than vanishing, so the layout doesn't jump. */

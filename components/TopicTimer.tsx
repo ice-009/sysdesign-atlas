@@ -232,7 +232,10 @@ export default function TopicTimer({
 
   return (
     <div
-      className="fixed bottom-20 left-3 right-3 z-[58] sm:bottom-5 sm:left-1/2 sm:right-auto sm:w-[min(560px,calc(100vw-11rem))] sm:-translate-x-1/2"
+      /* A compact pill rather than a bar across the column: it's the one piece
+         of chrome that floats over prose, so it should cover as little of it
+         as possible. The estimate and progress live in the details panel. */
+      className="fixed bottom-20 left-1/2 z-[58] w-max max-w-[calc(100vw-1.5rem)] -translate-x-1/2 sm:bottom-5"
       /* Deliberately not [data-noise]: that fades the whole element in focus
          mode, and this one floats over prose, so fading it means the text
          underneath reads straight through the bar. It recedes by dimming its
@@ -245,7 +248,7 @@ export default function TopicTimer({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 6 }}
             transition={{ type: 'spring', stiffness: 400, damping: 32 }}
-            className="mb-2 overflow-hidden rounded-2xl border px-4 py-3"
+            className="mb-2 w-[min(400px,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border px-4 py-3"
             style={{
               borderColor: 'var(--border-strong)',
               background: 'var(--panel)',
@@ -256,6 +259,18 @@ export default function TopicTimer({
               <Stat label="This session" value={fmt(elapsed)} />
               <Stat label="Total on topic" value={human(total)} tone={tone} />
               <Stat label="Estimate" value={`${estimateMin}m`} />
+            </div>
+
+            <div className="mt-3 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--bg-inset)' }}>
+              <motion.div
+                className="h-full rounded-full"
+                animate={{ width: `${pct}%` }}
+                transition={{ type: 'spring', stiffness: 120, damping: 24 }}
+                style={{ background: tone }}
+              />
+            </div>
+            <div className="mt-1 text-[11px]" style={{ color: 'var(--text-dim)' }}>
+              {verdict}
             </div>
 
             <div className="mt-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
@@ -287,7 +302,7 @@ export default function TopicTimer({
 
       <div
         data-timer-bar
-        className="flex items-center gap-3 rounded-2xl border px-3 py-2.5"
+        className="flex items-center gap-2 rounded-full border py-1 pl-1 pr-1.5"
         style={{
           borderColor: running ? `color-mix(in srgb, ${tone} 45%, transparent)` : 'var(--border-strong)',
           /* Fully opaque, not a blurred pane: it sits over prose and code, and
@@ -298,7 +313,7 @@ export default function TopicTimer({
       >
         <button
           onClick={running ? pause : start}
-          className="shrink-0 rounded-xl px-3.5 py-2 text-[12.5px] font-bold transition-colors"
+          className="shrink-0 rounded-full px-3 py-1.5 text-[12px] font-bold transition-colors"
           style={{
             background: running ? 'var(--bg-inset)' : `color-mix(in srgb, ${tone} 18%, transparent)`,
             color: running ? 'var(--text-soft)' : tone,
@@ -309,7 +324,7 @@ export default function TopicTimer({
         </button>
 
         <div
-          className="shrink-0 font-mono text-[17px] font-bold leading-none tabular-nums"
+          className="shrink-0 font-mono text-[14px] font-bold leading-none tabular-nums"
           style={{ color: elapsed > 0 ? 'var(--text)' : 'var(--text-dim)' }}
         >
           {fmt(elapsed)}
@@ -318,27 +333,13 @@ export default function TopicTimer({
           )}
         </div>
 
-        <div className="min-w-0 flex-1">
-          <div className="h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--bg-inset)' }}>
-            <motion.div
-              className="h-full rounded-full"
-              animate={{ width: `${pct}%` }}
-              transition={{ type: 'spring', stiffness: 120, damping: 24 }}
-              style={{ background: tone }}
-            />
-          </div>
-          <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--text-dim)' }}>
-            {awayNote ? (
-              <span style={{ color: '#fbbf24' }}>Paused while you were away.</span>
-            ) : (
-              verdict
-            )}
-          </div>
-        </div>
+        <span className="truncate text-[11px]" style={{ color: awayNote ? '#fbbf24' : 'var(--text-dim)' }}>
+          {awayNote ? 'Paused while you were away' : `/ ${estimateMin}m`}
+        </span>
 
         <button
           onClick={() => setOpen((o) => !o)}
-          className="grid h-7 w-7 shrink-0 place-items-center rounded-lg"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-full"
           style={{ background: 'var(--bg-inset)', color: 'var(--text-dim)' }}
           aria-label={open ? 'Hide timer details' : 'Show timer details'}
         >

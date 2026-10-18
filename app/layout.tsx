@@ -19,10 +19,11 @@ export const metadata: Metadata = {
     '66 in-depth topics, 16 full case studies, and the interview framework that gets you hired. Everything unlocked.',
 };
 
-// Avoid a flash of the wrong theme before React hydrates.
+// Avoid a flash of the wrong theme (or of a sidebar you hid) before React hydrates.
 const THEME_INIT = `(function(){try{var t=localStorage.getItem('sd.theme');
 var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;
-document.documentElement.classList.toggle('dark',d);}catch(e){
+document.documentElement.classList.toggle('dark',d);
+if(localStorage.getItem('sd.sidebar.hidden')==='1')document.documentElement.dataset.sidebar='hidden';}catch(e){
 document.documentElement.classList.add('dark');}})();`;
 
 // Deliberately NOT calling auth() here — reading cookies in the root layout

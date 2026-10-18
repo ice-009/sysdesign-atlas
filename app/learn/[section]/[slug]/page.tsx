@@ -16,6 +16,7 @@ import NotePanel from '@/components/NotePanel';
 import TableOfContents from '@/components/TableOfContents';
 import ReadingBar from '@/components/ReadingBar';
 import ResumeReading from '@/components/ResumeReading';
+import TopicKeys from '@/components/TopicKeys';
 import { IconArrow } from '@/components/Icons';
 
 export function generateStaticParams() {
@@ -55,6 +56,7 @@ export default async function TopicPage({
   return (
     <>
       <ReadingBar minutes={topic.minutes} />
+      <TopicKeys prev={prev ? topicHref(prev) : undefined} next={next ? topicHref(next) : undefined} />
       <div className="flex justify-center gap-8 px-5 xl:px-8">
         <article data-reading className="min-w-0 flex-1 py-10 pb-28">
           <nav
@@ -146,7 +148,7 @@ export default async function TopicPage({
                   className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider"
                   style={{ color: 'var(--text-dim)' }}
                 >
-                  <IconArrow size={12} className="rotate-180" /> Previous
+                  <IconArrow size={12} className="rotate-180" /> Previous <kbd className="ml-1 hidden font-mono font-normal normal-case opacity-70 lg:inline">[</kbd>
                 </div>
                 <div className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
                   {prev.title}
@@ -165,7 +167,7 @@ export default async function TopicPage({
                   className="mb-1 flex items-center justify-end gap-1.5 text-[11px] font-bold uppercase tracking-wider"
                   style={{ color: 'var(--text-dim)' }}
                 >
-                  Next <IconArrow size={12} />
+                  <kbd className="mr-1 hidden font-mono font-normal normal-case opacity-70 lg:inline">]</kbd> Next <IconArrow size={12} />
                 </div>
                 <div className="text-[14.5px] font-semibold" style={{ color: 'var(--text)' }}>
                   {next.title}

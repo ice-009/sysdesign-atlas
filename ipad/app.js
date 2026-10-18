@@ -168,27 +168,6 @@
     emit('prefs', { ...p });
   }
 
-  /* Show the page with someone else's settings without saving them — used by
-     "Show as drawn" to recreate the layout a scribble was made in. */
-  function previewPrefs(p) {
-    keepPlace(() => applyPreview(p));
-  }
-
-  function applyPreview(p) {
-    if (!p) {
-      root.style.removeProperty('--read-max');
-      root.style.removeProperty('--width-scale');
-      applyPrefs();
-    } else {
-      for (const k of ['size', 'font', 'leading', 'width']) if (p[k]) root.dataset[k] = p[k];
-      if (p.column) {
-        root.style.setProperty('--read-max', `${p.column}px`);
-        root.style.setProperty('--width-scale', '1');
-      }
-      emit('prefs', { ...S.prefs, ...p, preview: true });
-    }
-  }
-
   /* Text reflows when size, spacing or width changes; keep the reader on the
      same passage instead of wherever the old pixel offset now lands. Only
      once they're into the article — at the top, the top stays put. */
@@ -698,6 +677,19 @@
     $('#atlas-btn-menu').innerHTML = icon(isWide() ? 'sidebar' : 'menu', 22);
   }
 
+  /* The app's own pages, in sidebar order. ⌘1–⌘6 jump to them, and search
+     lists them so ⌘K gets you anywhere, not only to topics. */
+  const NAV = [
+    ['#/', 'home', 'Home', 'home'],
+    ['#/plan', 'plan', 'Plan', 'calendar'],
+    ['#/review', 'review', 'Review', 'cards'],
+    ['#/library', 'library', 'Library', 'bookmark'],
+    ['#/progress', 'progress', 'Progress', 'chart'],
+    ['#/settings', 'settings', 'Settings', 'settings'],
+  ];
+  const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
+  const MOD = IS_MAC ? '⌘' : 'Ctrl+';
+
   function setDrawer(open) {
     root.classList.toggle('sb-open', !!open && !isWide());
   }
@@ -713,17 +705,9 @@
   }
 
   function buildSidebar() {
-    $('#atlas-sb-main').innerHTML = [
-      ['#/', 'home', 'Home', 'home'],
-      ['#/plan', 'plan', 'Plan', 'calendar'],
-      ['#/review', 'review', 'Review', 'cards'],
-      ['#/library', 'library', 'Library', 'bookmark'],
-      ['#/progress', 'progress', 'Progress', 'chart'],
-      ['#/settings', 'settings', 'Settings', 'settings'],
-    ]
-      .map(
-        ([h, key, label, ic]) =>
-          `<a href="${h}" data-nav="${key}">${icon(ic, 19)}<span>${label}</span>${
+    $('#atlas-sb-main').innerHTML = NAV.map(
+        ([h, key, label, ic], i) =>
+          `<a href="${h}" data-nav="${key}" title="${label} (${MOD}${i + 1})">${icon(ic, 19)}<span>${label}</span>${
             key === 'library'
               ? '<span class="sb-badge" id="atlas-saved-count" hidden></span>'
               : key === 'plan'
@@ -884,20 +868,168 @@
     </a>`;
   }
 
+  /* ---------- install ----------
+     How to install depends on the browser: Chromium (Android, desktop) hands us
+     a prompt we can trigger from a button; Safari on iPhone and iPad only
+     installs from the Share menu; in-app browsers and desktop Firefox can't
+     install at all. One card, worded for whichever of those this is. */
+
+  const UA = navigator.userAgent;
+  const IS_IPAD = /iPad/.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1);
+  const IS_IOS = IS_IPAD || /iPhone|iPod/.test(UA);
+  const IS_ANDROID = /Android/.test(UA);
+  const IN_APP = /FBAN|FBAV|Instagram|LinkedInApp|Line\/|WhatsApp|Snapchat|Twitter|GSA\//.test(UA);
+  const IS_FIREFOX = /Firefox\//.test(UA);
+  const IS_MAC_SAFARI = !IS_IOS && /Macintosh/.test(UA) && /Safari\//.test(UA) && !/Chrome|Chromium|Edg\//.test(UA);
+  const DEVICE = IS_IPAD ? 'iPad' : IS_IOS ? 'iPhone' : IS_ANDROID ? 'phone' : 'computer';
+  const INSTALL_DISMISS_KEY = 'atlas.install.dismissed';
+
+  let installPrompt = null; // the deferred beforeinstallprompt event, when Chromium offers one
+  let justInstalled = false; // installed from this tab; the app itself opens elsewhere
+
+  addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installPrompt = e;
+    paintInstall();
+  });
+  addEventListener('appinstalled', () => {
+    installPrompt = null;
+    justInstalled = true;
+    paintInstall();
+  });
+
+  function installDismissed() {
+    try {
+      return localStorage.getItem(INSTALL_DISMISS_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function installMode() {
+    if (standalone) return 'installed';
+    if (justInstalled) return 'done';
+    if (installPrompt) return 'prompt';
+    if (IN_APP) return 'inapp';
+    if (IS_IOS) return 'ios';
+    if (IS_MAC_SAFARI) return 'mac-safari';
+    if (IS_FIREFOX && !IS_ANDROID) return 'unsupported';
+    return 'menu';
+  }
+
+  const OFFLINE_STEP = `Open <b>Atlas</b> once while online, and wait for <b>Available offline</b>.`;
+
+  function installSteps(mode) {
+    switch (mode) {
+      case 'ios':
+        return `<ol>
+          <li>Tap <b>Share</b> ${/CriOS|EdgiOS|FxiOS/.test(UA) ? 'in the address bar' : "in Safari's toolbar"}.</li>
+          <li>Choose <b>Add to Home Screen</b>, keep <b>Open as Web App</b> on, tap <b>Add</b>.</li>
+          <li>${OFFLINE_STEP.replace('Open <b>Atlas</b>', 'Open <b>Atlas</b> from your Home Screen')}</li>
+        </ol>`;
+      case 'mac-safari':
+        return `<ol>
+          <li>Choose <b>File → Add to Dock</b> in Safari's menu bar.</li>
+          <li>${OFFLINE_STEP}</li>
+        </ol>`;
+      case 'menu':
+        return IS_ANDROID
+          ? `<ol>
+              <li>Open the browser menu <b>⋮</b>.</li>
+              <li>Choose <b>Install app</b> or <b>Add to Home screen</b>.</li>
+              <li>${OFFLINE_STEP}</li>
+            </ol>`
+          : `<ol>
+              <li>Click the <b>install</b> icon at the right of the address bar — or open the browser menu and choose <b>Install SysDesign Atlas</b>.</li>
+              <li>${OFFLINE_STEP}</li>
+            </ol>`;
+      default:
+        return '';
+    }
+  }
+
+  function installBody(mode, compact) {
+    const lead = compact
+      ? ''
+      : `<p>Install Atlas on your ${DEVICE} to study with no connection — on a flight, a train, anywhere. It opens full-screen and keeps every topic on this device.</p>`;
+    switch (mode) {
+      case 'prompt':
+        return `${lead}<div class="install-actions">
+          <button class="btn primary" type="button" data-act="install">${icon('download', 18)} Install app</button>
+          ${compact ? '' : '<button class="btn small" type="button" data-act="install-later">Not now</button>'}
+        </div>`;
+      case 'ios':
+      case 'mac-safari':
+      case 'menu':
+        return `${lead}${installSteps(mode)}${compact ? '' : '<div class="install-actions"><button class="btn small" type="button" data-act="install-later">Not now</button></div>'}`;
+      case 'inapp':
+        return `<p>This in-app browser can't install apps. Open this page in ${IS_IOS ? 'Safari' : 'Chrome'} — look for <b>Open in browser</b> in the <b>⋯</b> menu — and install it from there.</p>`;
+      case 'unsupported':
+        return `<p>Firefox on a computer can't install web apps. Open this page in Chrome, Edge or Safari to install it — or keep reading here; everything works in the browser too.</p>`;
+      case 'done':
+        return `<p><b><span class="status-dot ok"></span>Installed.</b> Open <b>Atlas</b> from your ${IS_ANDROID || IS_IOS ? 'home screen or app list' : 'apps or dock'} — the first time, while online, and wait for <b>Available offline</b>.</p>`;
+      default:
+        return '';
+    }
+  }
+
   function installCard() {
     if (standalone && OFF.state === 'ready') return '';
-    if (!standalone) {
-      return `<div class="card install">
-        <h3>${icon('plane', 20)} Take it offline</h3>
-        <p>Install Atlas on your iPad to study with no connection — on a flight, a train, anywhere.</p>
-        <ol>
-          <li>Tap <b>Share</b> in Safari's toolbar.</li>
-          <li>Choose <b>Add to Home Screen</b>, keep <b>Open as Web App</b> on, tap <b>Add</b>.</li>
-          <li>Open <b>Atlas</b> from your Home Screen once while online, and wait for <b>Available offline</b>.</li>
-        </ol>
-      </div>`;
+    if (standalone) return `<div class="card install"><div data-offline="detail">${offlineDetail()}</div></div>`;
+    const mode = installMode();
+    if (installDismissed() && mode !== 'done') return '<div data-install="card"></div>';
+    return `<div data-install="card">${installCardInner(mode)}</div>`;
+  }
+
+  function installCardInner(mode) {
+    return `<div class="card install">
+      <h3>${icon('plane', 20)} ${mode === 'done' ? 'Atlas is installed' : 'Take it offline'}</h3>
+      ${installBody(mode, false)}
+    </div>`;
+  }
+
+  // The Settings row: always reachable, even after "Not now".
+  function installRow() {
+    const mode = installMode();
+    if (mode === 'installed') {
+      return `<div><b>Installed</b><small>You're using the installed app. It keeps working with no connection.</small></div>`;
     }
-    return `<div class="card install"><div data-offline="detail">${offlineDetail()}</div></div>`;
+    const title = mode === 'done' ? 'Installed' : 'Install app';
+    const sub =
+      mode === 'prompt'
+        ? `Add Atlas to your ${DEVICE}'s ${IS_ANDROID ? 'home screen and app list' : 'apps'} — full-screen, offline.`
+        : '';
+    return `<div><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}<div class="install-row">${installBody(mode, true)}</div></div>`;
+  }
+
+  function paintInstall() {
+    const mode = installMode();
+    for (const el of $$('[data-install="card"]')) {
+      el.innerHTML = installDismissed() && mode !== 'done' ? '' : installCardInner(mode);
+    }
+    for (const el of $$('[data-install="row"]')) el.innerHTML = installRow();
+  }
+
+  async function promptInstall() {
+    if (!installPrompt) return paintInstall();
+    const e = installPrompt;
+    installPrompt = null;
+    e.prompt();
+    try {
+      await e.userChoice;
+    } catch {
+      /* the browser decides; appinstalled fires on success */
+    }
+    paintInstall();
+  }
+
+  function dismissInstall() {
+    try {
+      localStorage.setItem(INSTALL_DISMISS_KEY, '1');
+    } catch {
+      /* private mode: the card just comes back next time */
+    }
+    paintInstall();
   }
 
   function homeView() {
@@ -1175,6 +1307,7 @@
 
       <section class="block"><h2>Offline</h2>
         <div class="list">
+          <div class="set-row" data-install="row">${installRow()}</div>
           <div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
           <div class="set-row"><div><b>Storage used</b><small id="atlas-storage">Checking…</small></div></div>
           <div class="set-row"><div><b>Check offline copy</b><small>Re-downloads anything missing. Needs a connection.</small></div>
@@ -1198,22 +1331,24 @@
 
       <section class="block"><h2>Keyboard shortcuts</h2>
         <div class="list"><div class="kbd-list">
-          <span><kbd>⌘</kbd> <kbd>K</kbd> or <kbd>/</kbd></span><span>Search</span>
+          <span><kbd>⌘</kbd> <kbd>K</kbd> or <kbd>/</kbd></span><span>Search topics and pages</span>
+          <span><kbd>⌘</kbd> <kbd>[</kbd> / <kbd>⌘</kbd> <kbd>]</kbd></span><span>Back / forward</span>
+          <span><kbd>⌘</kbd> <kbd>1</kbd> – <kbd>6</kbd></span><span>Home, Plan, Review, Library, Progress, Settings</span>
+          <span><kbd>⌘</kbd> <kbd>,</kbd></span><span>Settings</span>
           <span><kbd>[</kbd> <kbd>]</kbd></span><span>Previous / next topic</span>
           <span><kbd>T</kbd></span><span>Contents of this topic</span>
           <span><kbd>D</kbd></span><span>Mark done</span>
           <span><kbd>B</kbd></span><span>Bookmark</span>
-          <span><kbd>\\</kbd></span><span>Show / hide the sidebar</span>
+          <span><kbd>\\</kbd> or <kbd>⌃</kbd> <kbd>⌘</kbd> <kbd>S</kbd></span><span>Show / hide the sidebar</span>
           <span><kbd>H</kbd></span><span>Highlighter on / off</span>
-          <span><kbd>S</kbd></span><span>Add a scribble box</span>
-          <span><kbd>E</kbd></span><span>Eraser — removes highlights while the highlighter is on, strokes in scribble boxes otherwise (or a two-finger tap in a box)</span>
+          <span><kbd>E</kbd></span><span>Highlight eraser on / off</span>
           <span><kbd>⌘</kbd> <kbd>Z</kbd> / <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>Z</kbd></span><span>Undo / redo</span>
           <span><kbd>Esc</kbd></span><span>Close panels</span>
         </div></div>
       </section>
 
       <section class="block"><h2>About</h2>
-        <div class="list"><div class="set-row"><div><b>SysDesign Atlas · offline edition</b>
+        <div class="list"><div class="set-row"><div><b>SysDesign Atlas · offline app</b>
           <small>${TOPICS.length} topics · ${SECTIONS.length} tracks · about ${Math.round(TOTAL_MIN / 60)} hours of reading. Content is identical to the website.</small></div></div></div>
       </section>
     </div>`;
@@ -1443,6 +1578,14 @@
     results = out.slice(0, 40);
     sel = 0;
 
+    // Pages whose name starts with what was typed lead the list, so "plan ↵"
+    // goes to the Plan page rather than to a topic that mentions plans.
+    const pages = NAV.map((n, i) => [...n, i]).filter(([, , label]) => label.toLowerCase().startsWith(lq));
+    const off = pages.length;
+    const pagesHtml = pages.length
+      ? `<div class="sr-label">Go to</div>${pages.map(([h, , label, ic, i], k) => pageItem(h, label, ic, i, k, k === sel)).join('')}`
+      : '';
+
     // Your own highlights and their notes, from annotate.js.
     const mine = searchProviders.flatMap((fn) => {
       try {
@@ -1454,7 +1597,7 @@
     const mineHtml = mine.length
       ? `<div class="sr-label">Your highlights &amp; notes</div>${mine
           .map(
-            (m, k) => `<a class="sr-item" href="${m.href}" data-idx="${results.length + k}"${m.mark ? ` data-mark="${esc(m.mark)}"` : ''} style="--a:${m.accent || 'var(--accent)'}">
+            (m, k) => `<a class="sr-item" href="${m.href}" data-idx="${off + results.length + k}"${m.mark ? ` data-mark="${esc(m.mark)}"` : ''} style="--a:${m.accent || 'var(--accent)'}">
               <div class="sr-title"><span>${highlight(m.title, tokens)}</span></div>
               <div class="sr-meta"><span class="k">${esc(m.kicker || '')}</span></div>
               <div class="sr-snip">${m.snippet}</div>
@@ -1463,8 +1606,8 @@
           .join('')}`
       : '';
 
-    if (!results.length && mine.length) {
-      resultsEl.innerHTML = mineHtml;
+    if (!results.length && (mine.length || pages.length)) {
+      resultsEl.innerHTML = pagesHtml + mineHtml;
       return;
     }
     if (!results.length) {
@@ -1472,9 +1615,11 @@
       return;
     }
     resultsEl.innerHTML =
+      pagesHtml +
       `<div class="sr-label">${out.length > results.length ? `Top ${results.length} of ${out.length}` : `${results.length} topic${results.length > 1 ? 's' : ''}`}</div>` +
       results
-        .map((r, idx) => {
+        .map((r, k) => {
+          const idx = off + k;
           const s = SEC.get(r.t.section);
           const target = r.head ? topicHref(r.t, r.head[0]) : topicHref(r.t);
           return `<a class="sr-item${idx === sel ? ' sel' : ''}" href="${target}" data-idx="${idx}"${!r.head && r.find ? ` data-find="${esc(r.find)}"` : ''} style="--a:${s.accent}">
@@ -1501,7 +1646,14 @@
             })
             .join('')}`
         : '') +
+      `<div class="sr-label">Go to</div>${NAV.map(([h, , label, ic], i) => pageItem(h, label, ic, i, recent.length + i, false)).join('')}` +
       `<div class="sr-empty">Searches titles, headings and the full text of all ${TOPICS.length} topics — no connection needed.</div>`;
+  }
+
+  function pageItem(href, label, ic, i, idx, selected) {
+    return `<a class="sr-item sr-page${selected ? ' sel' : ''}" href="${href}" data-idx="${idx}">
+      <div class="sr-title">${icon(ic, 17)}<span>${label}</span><kbd class="sr-kbd">${MOD}${i + 1}</kbd></div>
+    </a>`;
   }
 
   function moveSel(delta) {
@@ -2065,6 +2217,10 @@
         return $('#atlas-import').click();
       case 'reset':
         return resetData();
+      case 'install':
+        return promptInstall();
+      case 'install-later':
+        return dismissInstall();
     }
   });
 
@@ -2098,6 +2254,43 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openSearch();
+      return;
+    }
+    /* The Mac conventions. Installed with Add to Dock there is no browser
+       toolbar, so these (and the in-app Back button) are the only way back. */
+    const mod = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (mod && !e.altKey) {
+      const k = e.key;
+      if (k === '[' || (k === 'ArrowLeft' && !e.target.closest('input, textarea'))) {
+        e.preventDefault();
+        if (depth() > 0) history.back();
+        return;
+      }
+      if (k === ']' || (k === 'ArrowRight' && !e.target.closest('input, textarea'))) {
+        e.preventDefault();
+        history.forward();
+        return;
+      }
+      if (k === '\\') {
+        e.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (k === ',') {
+        e.preventDefault();
+        go('#/settings');
+        return;
+      }
+      if (/^[1-6]$/.test(k) && !e.shiftKey) {
+        e.preventDefault();
+        go(NAV[Number(k) - 1][0]);
+        return;
+      }
+    }
+    // ⌃⌘S is the macOS shortcut for showing and hiding a sidebar.
+    if (IS_MAC && e.ctrlKey && e.metaKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      toggleSidebar();
       return;
     }
     if (e.target.closest && e.target.closest('input, textarea, select')) return;
@@ -2143,7 +2336,6 @@
     current: () => current,
     currentTopic,
     prefs: () => ({ ...S.prefs }),
-    previewPrefs,
     keepPlace,
     readFraction,
     scrollToFraction,

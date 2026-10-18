@@ -228,17 +228,6 @@
     });
   }
 
-  /* ---------- stroke drafts ---------- */
-
-  /* The stroke being drawn is checkpointed here every quarter second, so iOS
-     closing the app mid-stroke costs at most that much ink. */
-  const saveDraft = (draft) => setMeta('draft', draft);
-  const takeDraft = async () => {
-    const d = await getMeta('draft', null);
-    if (d) await setMeta('draft', undefined);
-    return d;
-  };
-
   /* ---------- housekeeping ---------- */
 
   /* Deleted marks can be restored for 30 days. After that the bulky stroke
@@ -269,8 +258,6 @@
     requeue,
     getMeta,
     setMeta,
-    saveDraft,
-    takeDraft,
     compact,
     observe,
     newId: (prefix) => `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
