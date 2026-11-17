@@ -41,6 +41,7 @@ export default function TopBar() {
 
   const links = [
     { href: '/learn', label: 'Learn' },
+    ...(session ? [{ href: '/plan', label: 'Today' }] : []),
     { href: '/path', label: 'Path' },
     { href: '/dashboard', label: 'Dashboard' },
     { href: '/practice', label: 'Drills' },

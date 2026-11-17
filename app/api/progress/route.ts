@@ -1,38 +1,11 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { currentUserId } from '@/lib/auth';
-import { getAllTopics } from '@/lib/content';
 import { logWebChange } from '@/lib/ipad-sync';
+import { pace } from '@/lib/pace';
 
 function today() {
   return new Date().toISOString().slice(0, 10);
-}
-
-type Row = { slug: string; timeSpent: number };
-
-/* How your logged time compares with the reading estimates, across every topic
-   you have actually timed. Untimed topics are excluded — otherwise the average
-   would just measure how much of the curriculum you have not started. */
-function pace(rows: Row[]) {
-  const estimate = new Map(getAllTopics().map((t) => [t.slug, t.minutes * 60]));
-  let seconds = 0;
-  let estimateSeconds = 0;
-  let topics = 0;
-
-  for (const r of rows) {
-    const est = estimate.get(r.slug);
-    if (!est || r.timeSpent <= 0) continue;
-    seconds += r.timeSpent;
-    estimateSeconds += est;
-    topics += 1;
-  }
-
-  return {
-    topics,
-    seconds,
-    estimateSeconds,
-    ratio: estimateSeconds ? seconds / estimateSeconds : null,
-  };
 }
 
 /** All progress rows for the signed-in user, keyed by slug. */

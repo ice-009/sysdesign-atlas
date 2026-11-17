@@ -20,6 +20,27 @@ npm run build        # check + prisma generate + next build
 npm start            # serve the production build
 ```
 
+## Your plan
+
+**Today** (`/plan`, in the top bar when signed in) is each reader's own plan. They pick what
+they're preparing for (a preset or any set of sections, with single topics left out if they like),
+minutes a day, days off and an optional finish-by date. Topics already finished are left out, and
+reading estimates are scaled to the reader's measured pace once they've timed three topics.
+
+Each day takes, first, whatever the previous study day held and didn't get finished, then the next
+topics in the queue (prerequisites first) while the day stays within budget. A skipped topic, or one
+read halfway, is at the top of the next day's list and the rest of the plan shifts back a day; a day
+missed entirely hands the same list on, so missed work never piles up. The page shows today only:
+one *Now* topic, the rest of today under it, and a one-click fix when the finish date slips past the
+target. *Calendar* shows how each past day went (finished, partly done, missed), today, and where the
+rest of the plan falls. On a topic that's on today's list, a strip at the end points to the plan's
+next topic; the dashboard has a Today card.
+
+The scheduler is `lib/study-plan.ts` — pure, like `lib/prep.ts`, and replayed from the plan's first
+day using when each topic was actually finished. Settings are kept as versions, each in force from
+the day it was saved, so a change reshapes today and the future without rewriting past days. The
+plan is one sync record (kind `plan`), read and written through `/api/plan`.
+
 ## Offline iPad edition
 
 A static, installable copy of the whole curriculum that works with no connection — built for an
@@ -54,7 +75,7 @@ up (auto: the shortest of 3 days / 1 week / 2 weeks that keeps days under 2½ ho
 the last day), the next six days, the sheet's nine weeks, and a revisit / stuck / partial check.
 Each item opens a sheet with status, revisit, a timer, notes, moving it to another day, and the Atlas
 topics that teach it; CSV export puts your progress back in the tracker's columns. The website
-dashboard shows the same plan and can tick items off. The plan is `lib/prep-plan.json`, made by
+dashboard shows the same plan, once you've started it, and can tick items off. The plan is `lib/prep-plan.json`, made by
 `python3 scripts/prep/import-tracker.py <workbook.xlsx>` (re-run it when the sheet changes); the
 scheduler is `lib/prep.ts`, which the iPad build transpiles so both sides schedule identically.
 

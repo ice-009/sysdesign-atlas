@@ -13,6 +13,7 @@ import PrereqBanner from '@/components/PrereqBanner';
 import TopicToolbar from '@/components/TopicToolbar';
 import TopicTimer from '@/components/TopicTimer';
 import NotePanel from '@/components/NotePanel';
+import PlanStrip from '@/components/PlanStrip';
 import TableOfContents from '@/components/TableOfContents';
 import ReadingBar from '@/components/ReadingBar';
 import ResumeReading from '@/components/ResumeReading';
@@ -136,6 +137,8 @@ export default async function TopicPage({
           <div className="prose mt-8" dangerouslySetInnerHTML={{ __html: topic.html }} />
 
           <NotePanel slug={topic.slug} section={section} />
+
+          <PlanStrip slug={topic.slug} />
 
           <nav data-noise className="mt-14 grid gap-3 sm:grid-cols-2">
             {prev ? (

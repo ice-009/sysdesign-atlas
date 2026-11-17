@@ -41,6 +41,8 @@ export const SYNC_KINDS = [
   'goal', //   the reader's track goal (topic = "main")
   // HLD + LLD plan (lib/prep.ts)
   'prep', //   one plan item's status (topic = item id), or the plan settings (topic = "settings")
+  // the reader's own study plan (lib/study-plan.ts)
+  'plan', //   the whole plan: sections, daily minutes, days off, target (topic = "main")
   // recall cards (lib/fsrs.ts)
   'srs', //    one card's memory state (topic = the topic's slug), or review settings (topic = "settings")
 ] as const;
@@ -423,15 +425,32 @@ export async function readPlanState(userId: string) {
 }
 
 export async function writePlanState(userId: string, topic: string, data: Prisma.InputJsonValue) {
+  await writeRecord(userId, 'prep', topic, data);
+}
+
+/* ---------- the reader's own study plan ----------
+   Same arrangement: one record, kept in the sync log, so the devices can
+   pick it up too. */
+
+export async function readStudyPlan(userId: string): Promise<unknown> {
+  const row = await prisma.syncRecord.findUnique({ where: { userId_id: { userId, id: 'plan:main' } } });
+  return row && !row.deleted ? row.data : null;
+}
+
+export async function writeStudyPlan(userId: string, data: Prisma.InputJsonValue | null) {
+  await writeRecord(userId, 'plan', 'main', data ?? {}, data === null);
+}
+
+async function writeRecord(userId: string, kind: 'prep' | 'plan', topic: string, data: Prisma.InputJsonValue, deleted = false) {
   await prisma.$transaction(async (tx) => {
     await ensureSyncState(tx, userId);
     const { seq } = await tx.syncState.update({ where: { userId }, data: { seq: { increment: 1 } } });
-    const id = `prep:${topic}`;
+    const id = `${kind}:${topic}`;
     const clock = serverClock();
     await tx.syncRecord.upsert({
       where: { userId_id: { userId, id } },
-      create: { userId, id, kind: 'prep', topic, data, clock, deleted: false, seq },
-      update: { kind: 'prep', data, clock, deleted: false, seq },
+      create: { userId, id, kind, topic, data, clock, deleted, seq },
+      update: { kind, data, clock, deleted, seq },
     });
   });
 }

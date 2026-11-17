@@ -6,6 +6,8 @@ import Reveal from './Reveal';
 import ProgressRing from './ProgressRing';
 import { SectionIcon, IconFlame, IconBookmark, IconArrow, IconTarget } from './Icons';
 import PlanPanel from './PlanPanel';
+import TodayCard from './TodayCard';
+import type { PlanPayload } from './useStudyPlan';
 import type { States } from '@/lib/prep';
 
 type Stats = {
@@ -21,6 +23,7 @@ export default function DashboardView({
   name,
   stats,
   plan,
+  studyPlan,
   perSection,
   review,
   recent,
@@ -30,6 +33,7 @@ export default function DashboardView({
   name: string;
   stats: Stats;
   plan: { states: Record<string, unknown>; settings: unknown };
+  studyPlan: PlanPayload;
   perSection: { slug: string; title: string; accent: string; icon: string; done: number; total: number }[];
   review: { slug: string; title: string; href: string; confidence: number; accent: string }[];
   recent: { title: string; href: string; completed: boolean; accent: string }[];
@@ -73,7 +77,13 @@ export default function DashboardView({
         </p>
       </Reveal>
 
-      <PlanPanel initialStates={plan.states as States} initialSettings={plan.settings} />
+      <TodayCard initial={studyPlan} />
+
+      {/* The switch-prep tracker's plan is one fixed plan; it only shows for
+          readers who have started working through it. */}
+      {(Object.keys(plan.states).length > 0 || plan.settings != null) && (
+        <PlanPanel initialStates={plan.states as States} initialSettings={plan.settings} />
+      )}
 
       {/* stat tiles */}
       <div className="mt-8 grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">

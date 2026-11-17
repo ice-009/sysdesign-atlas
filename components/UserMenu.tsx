@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { signOut, useSession } from 'next-auth/react';
 import { AnimatePresence, motion } from 'motion/react';
-import { IconLogout, IconChevron, IconTarget, IconBookmark, IconSpark, IconPhone } from './Icons';
+import { IconLogout, IconChevron, IconTarget, IconBookmark, IconSpark, IconPhone, IconCheck } from './Icons';
 
 function initials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -73,6 +73,7 @@ export default function UserMenu() {
   const isAdmin = user.role === 'ADMIN';
 
   const items = [
+    { href: '/plan', label: 'Today’s plan', icon: <IconCheck size={14} /> },
     { href: '/dashboard', label: 'Dashboard', icon: <IconTarget size={14} /> },
     { href: '/path', label: 'Learning path', icon: <IconSpark size={14} /> },
     { href: '/get-app', label: 'Get the app', icon: <IconPhone size={14} /> },
