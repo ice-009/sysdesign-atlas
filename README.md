@@ -89,6 +89,16 @@ Sources: `ipad/` (shell, styles, `app.js`, `store.js`, `track.js`, `plan.js`, `s
 `annotate.js`, service worker, icons), `lib/prep.ts` + `lib/prep-plan.json`, and
 `scripts/ipad/build.mjs`.
 
+## macOS app
+
+On a Mac with the Xcode Command Line Tools, run `npm run build:mac` after installing the project
+dependencies. Open `dist/macos/SysDesign Atlas.dmg` and drag the app into Applications. The universal
+build supports Apple silicon and Intel Macs running macOS 13 or later. It is signed for local use.
+
+The app bundles the curriculum, search, and review cards for offline use from the first launch.
+To sync with the iPad app or website, sign in under **Settings → Sync & backup**. Install a newer
+build to update the bundled curriculum.
+
 ## Deployment
 
 Live at <https://sysdesign-atlas.vercel.app> — Vercel (Next.js) with Neon Postgres.
