@@ -7,7 +7,7 @@ import { SCOPE_META, type Scope } from '@/lib/scope';
 
    It writes the choice onto <body> and lets CSS hide the cards that don't
    match, rather than lifting every section's list into client state — the
-   index is a server component rendering thirteen grids, and this keeps it
+   index is a server component rendering the topic grids, and this keeps it
    that way. Topics marked Both survive either filter, because they belong to
    both. Sections left with nothing hide themselves. */
 export default function ScopeFilter() {
@@ -21,7 +21,7 @@ export default function ScopeFilter() {
     };
   }, [active]);
 
-  const options: (Scope | null)[] = [null, 'HLD', 'LLD', 'Core'];
+  const options: (Scope | null)[] = [null, 'Core', 'Internals', 'HLD', 'LLD'];
 
   return (
     <div className="mt-6 flex flex-wrap items-center gap-1.5">

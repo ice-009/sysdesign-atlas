@@ -8,7 +8,9 @@ final class AtlasWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     init(resources: URL) {
         let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(AtlasResources(root: resources), forURLScheme: "atlas")
+        let content = AtlasResources(root: resources)
+        config.setURLSchemeHandler(content, forURLScheme: "atlas")
+        config.userContentController.addScriptMessageHandler(content, contentWorld: .page, name: "curriculum")
         config.userContentController.addScriptMessageHandler(AtlasSync(), contentWorld: .page, name: "atlasSync")
         config.userContentController.addUserScript(WKUserScript(
             source: "Object.defineProperty(window, 'ATLAS_PLATFORM', { value: 'macOS' });",

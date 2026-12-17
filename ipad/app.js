@@ -13,7 +13,7 @@
      #/settings                 reading, offline copy, your data
 
    Everything the reader produces — progress, bookmarks, notes, positions —
-   lives in localStorage under "atlas.*" and never leaves the device. */
+   lives in localStorage under "atlas.*" and syncs when signed in. */
 
 (function () {
   'use strict';
@@ -1297,7 +1297,8 @@
       `<div class="set-row stack"><div><b>${PREF_LABEL[k]}</b></div>${prefSeg(k)}</div>`;
     const offlineSettings = macApp
       ? `<div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
-          <div class="set-row"><div><b>Curriculum version</b><small>${esc(A.version.slice(0, 7))} · Install a newer copy of the Mac app to update the curriculum.</small></div></div>`
+          <div class="set-row"><div><b>Curriculum updates</b><small>Version ${esc(A.version.slice(0, 7))} · New lessons download automatically from the Atlas website.</small></div>
+            <button class="btn small" type="button" data-act="update">Check now</button></div>`
       : `<div class="set-row" data-install="row">${installRow()}</div>
           <div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
           <div class="set-row"><div><b>Storage used</b><small id="atlas-storage">Checking…</small></div></div>
@@ -1307,6 +1308,7 @@
             <button class="btn small" type="button" data-act="update">Check now</button></div>`;
     return `<div class="wrap reading">
       <header class="page-head"><h1>Settings</h1></header>
+      <div data-slot="sync"></div>
 
       <section class="block"><h2>Reading</h2>
         <div class="list">${['theme', 'size', 'font', 'leading', 'width'].map(prefRow).join('')}</div>
@@ -1314,7 +1316,6 @@
 
       <div data-slot="study"></div>
       <div data-slot="pencil"></div>
-      <div data-slot="sync"></div>
 
       <section class="block"><h2>Offline</h2>
         <div class="list">
@@ -1798,7 +1799,7 @@
   }
 
   /* A change to study state that arrived from another device or the website. */
-  function applyState(kind, slug, data, deleted) {
+  function applyState(kind, slug, data, deleted, batch = false) {
     if (!TOPIC.has(slug)) return;
     data = data || {};
     if (kind === 'done') {
@@ -1825,7 +1826,7 @@
       save('notes');
     } else return;
 
-    refreshProgressMarks();
+    if (!batch) refreshProgressMarks();
     const t = currentTopic();
     if (!t || t.slug !== slug) return;
     if (kind === 'done' || kind === 'conf') {
@@ -1836,6 +1837,16 @@
       const area = $('#atlas-note');
       // Never yank text out from under someone who is typing.
       if (area && document.activeElement !== area) area.value = S.notes[slug] || '';
+    }
+  }
+
+  function applySyncedRecords(records) {
+    const study = records.filter((r) => TOPIC.has(r.topic) && ['done', 'conf', 'bookmark', 'note', 'pos'].includes(r.kind));
+    if (!study.length) return;
+    for (const r of study) applyState(r.kind, r.topic, r.data, r.deleted, true);
+    refreshProgressMarks();
+    if (['home', 'section', 'library'].includes(current?.name) && searchEl.hidden && popover.hidden) {
+      render(current, { y: window.scrollY });
     }
   }
 
@@ -2039,7 +2050,13 @@
   }
 
   async function initServiceWorker() {
-    if (macApp) return setOffline('ready', { done: CONTENT_URLS.length });
+    if (macApp) {
+      setOffline('ready', { done: CONTENT_URLS.length });
+      if (navigator.onLine) checkMacCurriculum(false);
+      window.addEventListener('focus', maybeCheckForUpdate);
+      setInterval(maybeCheckForUpdate, 20 * 60 * 1000);
+      return;
+    }
     if (!('serviceWorker' in navigator) || !('caches' in window)) return setOffline('unsupported');
     const sw = navigator.serviceWorker;
 
@@ -2113,9 +2130,22 @@
     });
   }
 
+  async function checkMacCurriculum(manual) {
+    if (pendingUpdate) return offerUpdate();
+    try {
+      const updated = await window.webkit.messageHandlers.curriculum.postMessage(null);
+      if (updated) offerUpdate();
+      else if (manual) toast('Your curriculum matches the website.');
+    } catch {
+      if (manual) toast('Couldn’t reach the website. Your offline copy is available.');
+    }
+  }
+
   function maybeCheckForUpdate() {
-    if (!swReg || !navigator.onLine || Date.now() - lastUpdateCheck < 20 * 60 * 1000) return;
+    if (!navigator.onLine || Date.now() - lastUpdateCheck < 20 * 60 * 1000) return;
     lastUpdateCheck = Date.now();
+    if (macApp) return checkMacCurriculum(false);
+    if (!swReg) return;
     swReg.update().catch(() => {});
   }
   window.addEventListener('online', () => {
@@ -2124,6 +2154,7 @@
   });
 
   async function checkForUpdate() {
+    if (macApp) return checkMacCurriculum(true);
     if (!swReg) return toast('Offline mode isn’t available here.');
     if (!navigator.onLine) return toast('You’re offline — connect to check for updates.');
     lastUpdateCheck = Date.now();
@@ -2354,6 +2385,7 @@
     isWide,
     stateRecord,
     applyState,
+    applySyncedRecords,
     refreshMarks: refreshProgressMarks,
     isDone: (slug) => !!S.done[slug],
     doneAt: (slug) => S.done[slug] || 0,

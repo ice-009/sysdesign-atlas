@@ -97,16 +97,16 @@ export function ProgressProvider({
      it's open. A failed fetch leaves what's on screen alone. */
   useEffect(() => {
     if (!signedIn) return;
-    let last = Date.now();
+
     let busy = false;
     const refresh = async () => {
       if (busy || document.visibilityState !== 'visible') return;
-      if (Date.now() - last < 10_000 || Date.now() - lastWrite.current < 5_000) return;
+      if (Date.now() - lastWrite.current < 5_000) return;
       busy = true;
-      last = Date.now();
+      const started = lastWrite.current;
       try {
         const { p, b } = await fetchServer();
-        if (Date.now() - lastWrite.current < 5_000) return;
+        if (lastWrite.current !== started) return;
         if (p?.progress) setProgress(p.progress);
         if (p && 'pace' in p) setPace(p.pace ?? null);
         if (b?.bookmarks) setBookmarks(new Set(b.bookmarks));
@@ -117,7 +117,7 @@ export function ProgressProvider({
     const onVis = () => document.visibilityState === 'visible' && refresh();
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', onVis);
-    const id = window.setInterval(refresh, 90_000);
+    const id = window.setInterval(refresh, 30_000);
     return () => {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', onVis);

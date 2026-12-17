@@ -62,6 +62,15 @@ export const SECTIONS: Section[] = [
     icon: 'atom',
   },
   {
+    dir: '13-internals',
+    slug: 'internals',
+    title: 'How Systems Work',
+    desc: 'Follow a browser request through DNS, TLS and HTTP. Then step inside a container and watch Kubernetes replace a failed Pod.',
+    group: 'Core Systems',
+    accent: '#14b8a6',
+    icon: 'network',
+  },
+  {
     dir: '02-building-blocks',
     slug: 'building-blocks',
     title: 'Building Blocks',

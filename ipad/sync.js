@@ -104,7 +104,7 @@
   // On a Mac the app is a window beside others: clicking back into it is
   // the moment you'd expect to see what you just did on the iPad or website.
   window.addEventListener('focus', () => {
-    if (st.token && Date.now() - st.lastSync > 15 * 1000) schedule(400);
+    if (st.token) schedule(400);
   });
   // While it's on screen, pull about once a minute so another device's marks
   // show up without a relaunch; in the background, only push the backlog.
@@ -204,9 +204,7 @@
     }
 
     const changed = await Store.applyRemote(plain);
-    for (const c of changed) {
-      if (STATE_KINDS.has(c.kind)) Atlas.applyState(c.kind, c.topic, c.data, c.deleted);
-    }
+    Atlas.applySyncedRecords(changed);
     for (const { r, mine, text } of notes) {
       Store.observe(r.clock);
       const rec = await Store.put({ id: r.id, kind: 'note', topic: r.topic, data: { ...mine.data, text }, deleted: false });
@@ -238,7 +236,8 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const body = await res.json();
 
-        await merge([...(body.changes || []), ...(body.rejected || [])], batch);
+        const remote = new Map([...body.changes, ...body.rejected].map((r) => [r.id, r]));
+        await merge([...remote.values()], batch);
         await Store.ack(batch);
         st.cursor = String(body.cursor || st.cursor);
         await Store.setMeta('cursor', st.cursor);
@@ -340,8 +339,8 @@
       slot.innerHTML = `<section class="block"><h2>Sync &amp; backup</h2>
         <div class="list">
           <form class="set-row stack sync-form" id="atlas-signin" novalidate>
-            <div><b>Back up to your Atlas account</b>
-              <small>Highlights, ink, progress, bookmarks and notes sync whenever you're online, and the website shows the same progress. Everything keeps working offline either way.</small></div>
+            <div><b>Sync with the Atlas website and your other devices</b>
+              <small>Use the same Atlas email and password on the website, Mac and iPad. Progress, confidence, bookmarks and notes sync when online. Highlights, ink and review cards sync between the offline apps.</small></div>
             ${st.message ? `<div class="sync-msg">${esc(st.message)}</div>` : ''}
             <input id="atlas-email" class="field" type="email" inputmode="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Email" required>
             <input id="atlas-password" class="field" type="password" autocomplete="current-password" placeholder="Password" required>
@@ -429,12 +428,20 @@
       st.cursor = await Store.getMeta('cursor', '0');
       st.lastSync = await Store.getMeta('lastSync', 0);
       await seedState();
+      // A previous app version may have received changes for lessons it
+      // didn't contain yet. Restore those records when new lessons arrive.
+      if (await Store.getMeta('restoredVersion', '') !== Atlas.data.version) {
+        const records = await Promise.all([...STATE_KINDS].map((kind) => Store.byKind(kind)));
+        Atlas.applySyncedRecords(records.flat());
+        await Store.setMeta('restoredVersion', Atlas.data.version);
+      }
       await refreshPending();
       if (st.token) schedule(800);
     } catch (err) {
       console.warn('[sync] unavailable', err);
     }
     paint();
+    paintSettings();
   })();
 
   window.AtlasSync = { syncNow, status, signIn, signOut, state: st };

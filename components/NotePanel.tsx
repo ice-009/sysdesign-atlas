@@ -11,52 +11,105 @@ export default function NotePanel({ slug, section }: { slug: string; section: st
   const [body, setBody] = useState('');
   const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [limitMsg, setLimitMsg] = useState<string | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const loaded = useRef(false);
+  const edit = useRef<(text: string) => void>(() => {});
+  const [error, setError] = useState('');
 
   useEffect(() => {
     if (status !== 'authenticated') return;
-    fetch(`/api/notes?slug=${encodeURIComponent(slug)}`)
-      .then((r) => r.json())
-      .then((d) => {
-        setBody(d.note ?? '');
-        loaded.current = true;
-      })
-      .catch(() => {
-        loaded.current = true;
-      });
-  }, [slug, status]);
+    let active = true;
+    let revision = 0;
+    let dirty = false;
+    let saving = false;
+    let draft = '';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let read = 0;
+    setBody('');
+    setError('');
+    setLimitMsg(null);
+    setState('idle');
 
-  // Debounced autosave — one write ~700ms after typing stops.
-  useEffect(() => {
-    if (status !== 'authenticated' || !loaded.current) return;
-    if (timer.current) clearTimeout(timer.current);
-    setState('saving');
-    timer.current = setTimeout(async () => {
+    async function refresh() {
+      if (dirty || saving || document.hidden) return;
+      const request = ++read;
+      const before = revision;
       try {
-        const res = await fetch('/api/notes', {
+        const response = await fetch('/api/notes?slug=' + encodeURIComponent(slug), { cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const { note } = await response.json();
+        if (!active || request !== read || revision !== before) return;
+        setBody(note ?? '');
+        setError('');
+      } catch {
+        if (active && request === read && revision === before) setError('Couldn’t refresh this note.');
+      }
+    }
+
+    async function save() {
+      if (!dirty || saving) return;
+      saving = true;
+      const sent = revision;
+      try {
+        const response = await fetch('/api/notes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ slug, section, body }),
+          body: JSON.stringify({ slug, section, body: draft }),
+          keepalive: true,
         });
-        if (res.status === 402) {
-          const d = await res.json();
-          setLimitMsg(d.message ?? 'Note limit reached.');
-          setState('idle');
+        if (response.status === 402) {
+          const data = await response.json();
+          if (active && revision === sent) {
+            setLimitMsg(data.message ?? 'Note limit reached.');
+            setState('idle');
+          }
           return;
         }
-        setLimitMsg(null);
+        if (!response.ok) throw new Error();
+        if (sent === revision) {
+          dirty = false;
+          if (active) {
+            setState('saved');
+            setError('');
+            setLimitMsg(null);
+          }
+        }
       } catch {
-        setState('idle');
-        return;
+        if (active && revision === sent) {
+          setState('idle');
+          setError('Note unsaved. Reconnect or edit to retry.');
+        }
+      } finally {
+        saving = false;
+        if (sent !== revision) void save();
       }
-      setState('saved');
-      setTimeout(() => setState('idle'), 1600);
-    }, 700);
-    return () => {
-      if (timer.current) clearTimeout(timer.current);
+    }
+
+    edit.current = (text) => {
+      draft = text;
+      revision++;
+      dirty = true;
+      setBody(text);
+      setState('saving');
+      setError('');
+      clearTimeout(timer);
+      timer = setTimeout(save, 700);
     };
-  }, [body, slug, section, status]);
+    const resume = () => dirty ? void save() : void refresh();
+    const visibility = () => document.hidden ? void save() : resume();
+    void refresh();
+    window.addEventListener('focus', resume);
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', visibility);
+    const poll = window.setInterval(refresh, 30000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      clearInterval(poll);
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', visibility);
+      void save();
+    };
+  }, [slug, section, status]);
 
   if (status === 'loading') return null;
 
@@ -95,6 +148,7 @@ export default function NotePanel({ slug, section }: { slug: string; section: st
           </motion.span>
         )}
       </div>
+      {error && <p role="status">{error}</p>}
       {limitMsg && (
         <div
           className="mb-2 flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-[13px]"
@@ -108,7 +162,7 @@ export default function NotePanel({ slug, section }: { slug: string; section: st
       )}
       <textarea
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => edit.current(e.target.value)}
         placeholder="What did your own design miss? Log the gap — that becomes your real curriculum."
         rows={5}
         className="w-full resize-y rounded-xl border p-3.5 font-mono text-[13.5px] leading-relaxed outline-none transition-colors focus:border-[var(--accent)]"
