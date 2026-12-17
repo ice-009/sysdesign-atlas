@@ -78,6 +78,7 @@ function rewriteLinks(html, t) {
     if (/^(https?:|mailto:)/.test(href)) return whole;
 
     if (href.startsWith('#')) return `href="#/t/${t.section.slug}/${t.slug}/${href.slice(1)}"`;
+    if (href === '/ipad' || href === '/ipad/') return 'href="#/"';
 
     const m = href.match(/^\/learn(?:\/([\w-]+))?(?:\/([\w-]+))?\/?(?:#(.*))?$/);
     if (m) {

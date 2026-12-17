@@ -73,7 +73,8 @@
   const fmtDate = (v) => new Date(v).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
   const wideMQ = matchMedia('(min-width: 1024px)');
   const isWide = () => wideMQ.matches;
-  const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  const macApp = window.ATLAS_PLATFORM === 'macOS';
+  const standalone = macApp || navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
   const debounce = (fn, ms) => {
     let t = 0;
     return (...a) => {
@@ -1294,6 +1295,16 @@
   function settingsView() {
     const prefRow = (k) =>
       `<div class="set-row stack"><div><b>${PREF_LABEL[k]}</b></div>${prefSeg(k)}</div>`;
+    const offlineSettings = macApp
+      ? `<div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
+          <div class="set-row"><div><b>Curriculum version</b><small>${esc(A.version.slice(0, 7))} · Install a newer copy of the Mac app to update the curriculum.</small></div></div>`
+      : `<div class="set-row" data-install="row">${installRow()}</div>
+          <div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
+          <div class="set-row"><div><b>Storage used</b><small id="atlas-storage">Checking…</small></div></div>
+          <div class="set-row"><div><b>Check offline copy</b><small>Re-downloads anything missing. Needs a connection.</small></div>
+            <button class="btn small" type="button" data-act="repair">${icon('refresh', 16)} Repair</button></div>
+          <div class="set-row"><div><b>Updates</b><small>Content version ${esc(A.version.slice(0, 7))}, on this device since ${fmtDate(S.version.at)}. New content downloads by itself whenever you're online.</small></div>
+            <button class="btn small" type="button" data-act="update">Check now</button></div>`;
     return `<div class="wrap reading">
       <header class="page-head"><h1>Settings</h1></header>
 
@@ -1307,13 +1318,7 @@
 
       <section class="block"><h2>Offline</h2>
         <div class="list">
-          <div class="set-row" data-install="row">${installRow()}</div>
-          <div class="set-row"><div data-offline="detail">${offlineDetail()}</div></div>
-          <div class="set-row"><div><b>Storage used</b><small id="atlas-storage">Checking…</small></div></div>
-          <div class="set-row"><div><b>Check offline copy</b><small>Re-downloads anything missing. Needs a connection.</small></div>
-            <button class="btn small" type="button" data-act="repair">${icon('refresh', 16)} Repair</button></div>
-          <div class="set-row"><div><b>Updates</b><small>Content version ${esc(A.version.slice(0, 7))}, on this device since ${fmtDate(S.version.at)}. New content downloads by itself whenever you're online.</small></div>
-            <button class="btn small" type="button" data-act="update">Check now</button></div>
+          ${offlineSettings}
         </div>
       </section>
 
@@ -1875,7 +1880,7 @@
     }
     const name = `atlas-progress-${dayKey()}.json`;
     const file = new File([JSON.stringify(payload, null, 2)], name, { type: 'application/json' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    if (!macApp && navigator.canShare && navigator.canShare({ files: [file] })) {
       navigator.share({ files: [file], title: 'Atlas progress' }).catch(() => {});
       return;
     }
@@ -2034,6 +2039,7 @@
   }
 
   async function initServiceWorker() {
+    if (macApp) return setOffline('ready', { done: CONTENT_URLS.length });
     if (!('serviceWorker' in navigator) || !('caches' in window)) return setOffline('unsupported');
     const sw = navigator.serviceWorker;
 

@@ -13,6 +13,7 @@
     "db:deploy": "prisma db push && node prisma/seed.mjs",
     "build:next": "node scripts/ipad/build.mjs && BUILD_STANDALONE=1 next build",
     "build:ipad": "node scripts/ipad/build.mjs",
+    "build:mac": "bash scripts/macos/build.sh",
     "ipad": "node scripts/ipad/build.mjs && node scripts/ipad/serve.mjs"
   },
   "dependencies": {

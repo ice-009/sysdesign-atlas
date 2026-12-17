@@ -147,13 +147,22 @@
   const toWire = (r) => ({ id: r.id, kind: r.kind, topic: r.topic, data: r.data, clock: r.clock, deleted: !!r.deleted });
 
   async function post(path, body, method = 'POST') {
+    const headers = { 'Content-Type': 'application/json', ...(st.token ? { Authorization: `Bearer ${st.token}` } : {}) };
+    const payload = body ? JSON.stringify(body) : undefined;
+    if (window.ATLAS_PLATFORM === 'macOS') {
+      const reply = await window.webkit.messageHandlers.atlasSync.postMessage({
+        path, method, authorization: headers.Authorization || '', body: payload || '',
+      });
+      return new Response(reply.status === 204 ? null : reply.body, { status: reply.status });
+    }
+
     const ctl = new AbortController();
     const kill = setTimeout(() => ctl.abort(), 30000);
     try {
       return await fetch(API + path, {
         method,
-        headers: { 'Content-Type': 'application/json', ...(st.token ? { Authorization: `Bearer ${st.token}` } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
+        headers,
+        body: payload,
         signal: ctl.signal,
         cache: 'no-store',
       });
@@ -314,6 +323,7 @@
   }
 
   function deviceName() {
+    if (window.ATLAS_PLATFORM === 'macOS') return 'Mac · SysDesign Atlas';
     const ua = navigator.userAgent;
     const ipad = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
     const kind = ipad ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : 'Browser';
