@@ -96,8 +96,9 @@ dependencies. Open `dist/macos/SysDesign Atlas.dmg` and drag the app into Applic
 build supports Apple silicon and Intel Macs running macOS 13 or later. It is signed for local use.
 
 The app bundles the curriculum, search, and review cards for offline use from the first launch.
-To sync with the iPad app or website, sign in under **Settings → Sync & backup**. Install a newer
-build to update the bundled curriculum.
+Use the same Atlas account on the website and under **Settings → Sync & backup** on each device.
+The Mac checks the website for new lessons on launch and periodically while online. Choose
+**Reload** to use a downloaded curriculum immediately, or reopen the app later.
 
 ## Deployment
 

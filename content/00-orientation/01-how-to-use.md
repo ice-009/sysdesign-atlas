@@ -38,7 +38,7 @@ Interview-specific advice exists, but it's confined to an [appendix](../10-appen
 
 | Group | Tracks | What it gives you |
 |---|---|---|
-| **Core Systems** | Orientation, Foundations, Building Blocks, Distributed Systems, Data & Storage | Why anything costs what it costs, the components you assemble, how correctness survives failure, and what happens beneath a query |
+| **Core Systems** | Orientation, Foundations, How Systems Work, Building Blocks, Distributed Systems, Data & Storage | Why anything costs what it costs, the components you assemble, how correctness survives failure, and what happens beneath a query |
 | **AI Systems** | AI Foundations, AI Infrastructure, Applied AI Systems | How models run as systems: tokens and attention, GPUs and interconnects, training and serving at scale, then retrieval, agents, and evaluation |
 | **Applied Design** | Case Studies, Guided Builds, Low-Level Design, HLD Bridge | Complete designs — presented finished, or constructed phase by phase — plus the class-level half of design, and the topics that span both altitudes |
 | **Appendix** | Interviews | The framework, rubrics, mock transcript, question bank |
@@ -70,6 +70,8 @@ Mark a page complete with the button on it. That's what feeds the readiness chec
 ## Three ways to run this
 
 ### Depth-first — "I want to actually understand systems"
+
+Curious about what happens when you open a page? Start [How Systems Work](../13-internals/dns.html) after Foundations. Trace a request from a DNS lookup to a Kubernetes Pod. For practice modelling classes and their responsibilities, head to [Low-Level Design](../11-lld/three-day-plan.html).
 
 The intended path. Read Core Systems in order, then choose: AI Systems if that's where you're heading, Applied Design if you want to consolidate first. Either order works; both is better.
 

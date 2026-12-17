@@ -164,7 +164,7 @@ const cardsFile = emitHashed('cards.json', JSON.stringify(cardsByTopic));
 // produce byte-identical output, or every deploy of the website would make the
 // installed app announce an "update" that changes nothing.
 const version = hash(topicMeta.map((t) => t.file).join() + searchFile + cardsFile);
-const dataBody = `window.ATLAS=${JSON.stringify({
+const indexData = JSON.stringify({
   version,
   groups: content.GROUPS,
   sections: content.SECTIONS.map(({ slug, title, desc, group, accent, icon }) => ({
@@ -175,7 +175,8 @@ const dataBody = `window.ATLAS=${JSON.stringify({
   search: searchFile,
   cards: cardsFile,
   api: API,
-})};\n`;
+});
+const dataBody = `window.ATLAS=${indexData};\n`;
 
 /* ---------- styles ---------- */
 
@@ -197,6 +198,17 @@ if (overrides === undefined) throw new Error('ipad/app.css is missing its /* @pr
 const cssFile = emitHashed('app.css', `${vars}\n${proseCss}\n${overrides}`);
 
 const dataFile = emitHashed('data.js', dataBody);
+
+// A single, verifiable snapshot lets the Mac reader update its content
+// without downloading or executing a new app shell.
+if (OUT === path.join(ROOT, 'public/ipad')) {
+  const paths = [...topicMeta.map((t) => t.file), searchFile, cardsFile];
+  const files = Object.fromEntries(paths.map((file) => [file, fs.readFileSync(path.join(OUT, file), 'utf8')]));
+  const snapshot = JSON.stringify({ index: indexData, files });
+  const digest = crypto.createHash('sha256').update(snapshot).digest('hex');
+  emit('curriculum.json', JSON.stringify({ dataFile, digest }));
+  emit(`curriculum.${digest}.json`, snapshot);
+}
 
 /* ---------- prep plan ---------- */
 

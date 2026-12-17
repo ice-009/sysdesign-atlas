@@ -20,16 +20,9 @@ export default function LearnIndex() {
           The curriculum
         </h1>
         <p className="mt-3 max-w-[68ch] text-[16.5px]" style={{ color: 'var(--text-soft)' }}>
-          {topics.length} topics in four groups, ordered so that nothing depends on something you
-          have not read yet. Foundations first — every later decision is downstream of them. Each
-          topic lists what it assumes; mark topics complete and rate your confidence as you go.
-        </p>
-        <p className="mt-3 max-w-[68ch] text-[15px]" style={{ color: 'var(--text-dim)' }}>
-          Every topic is tagged by design altitude — <strong style={{ color: '#38bdf8' }}>HLD</strong>{' '}
-          for services and the traffic between them,{' '}
-          <strong style={{ color: '#f97316' }}>LLD</strong> for classes inside one process,{' '}
-          <strong style={{ color: '#a78bfa' }}>HLD + LLD</strong> where a topic spans both, and{' '}
-          <strong style={{ color: '#94a3b8' }}>Core</strong> for the background underneath them.
+          {topics.length} topics across {groups.length} groups. Start with common foundations, or
+          follow a browser request in <strong>How Systems Work</strong>. Choose HLD to design
+          services and LLD to design classes. Lessons tagged HLD + LLD appear in both filters.
         </p>
         <ScopeFilter />
       </Reveal>
