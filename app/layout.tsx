@@ -14,9 +14,9 @@ import ReadingGuide from '@/components/ReadingGuide';
 import LinkPreview from '@/components/LinkPreview';
 
 export const metadata: Metadata = {
-  title: 'SysDesign Atlas — Master system design for MAANG interviews',
-  description:
-    '66 in-depth topics, 16 full case studies, and the interview framework that gets you hired. Everything unlocked.',
+  title: 'SysDesign Atlas | System Design and AI Infrastructure',
+  description: 'Learn system design from queueing and replication to distributed training and LLM inference. Follow prerequisites, work through case studies and build systems in stages.',
+  metadataBase: new URL('https://sysdesign-atlas.vercel.app/'),
 };
 
 // Avoid a flash of the wrong theme (or of a sidebar you hid) before React hydrates.
@@ -28,7 +28,7 @@ document.documentElement.classList.add('dark');}})();`;
 
 // Deliberately NOT calling auth() here — reading cookies in the root layout
 // makes every page dynamic. SessionProvider fetches the session client-side
-// instead, which lets all 66 content pages prerender at build time.
+// instead, which lets the content pages prerender at build time.
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const index = getSearchIndex();
   const { topics: totalTopics } = getStats();

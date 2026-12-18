@@ -1,8 +1,10 @@
-# SysDesign Atlas
+# SysDesign Atlas · System design and AI infrastructure
 
-A systems curriculum that goes from the physics upward: hardware and queueing, the components you assemble out of them, distributed correctness, storage internals, and then the same treatment applied to AI infrastructure — GPUs, distributed training, inference serving, retrieval, and agents.
+[Browse the curriculum](https://sysdesign-atlas.vercel.app/learn) · [Distributed systems](https://sysdesign-atlas.vercel.app/learn/distributed) · [AI infrastructure](https://sysdesign-atlas.vercel.app/learn/ai-infra) · [Guided builds](https://sysdesign-atlas.vercel.app/learn/builds)
 
-It is built to be *learned*, not skimmed before an interview. Every topic declares what it assumes, so the material arrives in an order where nothing appears out of nowhere. Interview-specific advice exists, but it lives in an appendix at the end where it belongs.
+Why does latency rise before a server reaches full utilisation? How much GPU memory does inference need? SysDesign Atlas teaches system design through worked calculations, linked prerequisites and primary sources.
+
+Start with queues and hardware limits, then follow the distributed systems track into replication and storage or the AI track into training and inference. Guided builds show how designs change as demand grows.
 
 ## Run it
 

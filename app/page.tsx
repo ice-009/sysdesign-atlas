@@ -5,6 +5,17 @@ import HeroVisual from '@/components/HeroVisual';
 import Reveal from '@/components/Reveal';
 import { SectionIcon, IconArrow, IconCheck, IconSpark } from '@/components/Icons';
 
+export const metadata = {
+  alternates: { canonical: '/' },
+  openGraph: {
+    title: 'SysDesign Atlas | System Design and AI Infrastructure',
+    description: 'Learn system design from queueing and replication to distributed training and LLM inference. Follow prerequisites, work through case studies and build systems in stages.',
+    url: '/',
+    images: ['/share.png'],
+  },
+  twitter: { card: 'summary_large_image', images: ['/share.png'] },
+};
+
 export default async function Home() {
   const stats = getStats();
   const topics = getAllTopics();
