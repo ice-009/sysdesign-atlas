@@ -271,6 +271,34 @@ body {
   color: var(--text-dim);
 }
 
+/* Adapt to the reading column, including when a sidebar is open. */
+.viz-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17em), 1fr));
+  gap: 1rem;
+}
+.viz-panel {
+  --panel-accent: #38bdf8;
+  padding: 1em;
+  border: 1px solid color-mix(in srgb, var(--panel-accent) 55%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-accent) 9%, transparent);
+  overflow-wrap: anywhere;
+  font-family: var(--font-sans);
+  line-height: 1.5;
+}
+.viz-panel + .viz-panel { --panel-accent: #fb7185; }
+.viz-panel strong { display: block; text-align: center; }
+.prose .viz-panel ul {
+  list-style: disc;
+  margin: .8em 0 0;
+  padding-left: 1.2em;
+  font-size: .94em;
+  color: var(--text-soft);
+}
+.viz-panel li::marker { color: var(--panel-accent); }
+.viz-panel li:last-child { margin-bottom: 0; }
+
 /* nodes fade+rise in sequence */
 .viz-node { animation: viz-in .5s both cubic-bezier(.2,0,0,1); animation-delay: var(--d, 0s); }
 .viz-node rect {
