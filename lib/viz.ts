@@ -1,4 +1,4 @@
-/* Server-rendered SVG diagrams.
+/* Server-rendered diagrams.
 
    Authored as a ```viz fence containing JSON. Rendering happens at build time
    and animation is pure CSS, so there's no client JS and no hydration cost.
@@ -244,30 +244,17 @@ ${s.note ? `    <text x="${w / 2}" y="${h - 4}" text-anchor="middle" class="viz-
 /* ---------- compare ---------- */
 
 function compare(s: Extract<VizSpec, { type: 'compare' }>) {
-  const w = 460;
-  const colW = 210;
-  const rows = Math.max(s.left.items.length, s.right.items.length);
-  const h = 58 + rows * 24 + 14;
+  const panel = (side: typeof s.left) => `
+    <div class="viz-panel">
+      <strong>${esc(side.title)}</strong>
+      <ul>${side.items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
+    </div>`;
 
-  const col = (side: { title: string; items: string[] }, x: number, accent: string, i: number) => `
-    <g class="viz-node" style="--a:${accent};--d:${(i * 0.1).toFixed(2)}s">
-      <rect x="${x}" y="14" width="${colW}" height="${h - 28}" rx="12"/>
-      <text x="${x + colW / 2}" y="40" text-anchor="middle" class="viz-label">${esc(side.title)}</text>
-    </g>
-${side.items
-  .map(
-    (it, j) =>
-      `    <text x="${x + 16}" y="${64 + j * 24}" class="viz-sub" text-anchor="start">• ${esc(it)}</text>`
-  )
-  .join('\n')}`;
-
-  return shell(
-    `${col(s.left, 12, '#38bdf8', 0)}
-${col(s.right, w - colW - 12, '#fb7185', 1)}`,
-    w,
-    h,
-    s.caption
-  );
+  return `<figure class="viz viz-compare">
+  <div class="viz-columns">${panel(s.left)}${panel(s.right)}
+  </div>
+${s.caption ? `  <figcaption>${esc(s.caption)}</figcaption>` : ''}
+</figure>`;
 }
 
 /* ---------- steps ----------
