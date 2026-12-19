@@ -145,9 +145,17 @@
   /* ---------- preferences ---------- */
 
   const darkMQ = matchMedia('(prefers-color-scheme: dark)');
-  const THEME_BG = { light: '#ffffff', sepia: '#f6f0e4', dark: '#07090e' };
+  const THEME_BG = {
+    light: '#ffffff', sepia: '#f6f0e4', dusk: '#1f2530', mocha: '#2a2420', graphite: '#2a2b2f', dark: '#07090e',
+  };
+  // Dusk, Mocha and Graphite sit between Light and Dark. Each is applied as
+  // `dark` plus its own class, so all the dark-mode rules keep working.
+  const DIM_THEMES = ['dusk', 'mocha', 'graphite'];
   const PREF_OPTS = {
-    theme: [['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark']],
+    theme: [
+      ['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dusk', 'Dusk'],
+      ['mocha', 'Mocha'], ['graphite', 'Graphite'], ['dark', 'Dark'],
+    ],
     size: [['s', 'S'], ['m', 'M'], ['l', 'L'], ['xl', 'XL']],
     font: [['sans', 'Sans'], ['serif', 'Serif']],
     leading: [['tight', 'Compact'], ['normal', 'Normal'], ['loose', 'Relaxed']],
@@ -157,9 +165,11 @@
 
   function applyPrefs() {
     const p = S.prefs;
-    const theme = p.theme === 'auto' ? (darkMQ.matches ? 'dark' : 'light') : p.theme;
-    root.classList.toggle('dark', theme === 'dark');
+    let theme = p.theme === 'auto' ? (darkMQ.matches ? 'dark' : 'light') : p.theme;
+    if (!THEME_BG[theme]) theme = 'light';
+    root.classList.toggle('dark', theme === 'dark' || DIM_THEMES.includes(theme));
     root.classList.toggle('sepia', theme === 'sepia');
+    DIM_THEMES.forEach((t) => root.classList.toggle(t, theme === t));
     root.classList.toggle('sb-collapsed', !!p.sbCollapsed);
     root.dataset.size = p.size;
     root.dataset.font = p.font;
@@ -192,11 +202,17 @@
 
   if (darkMQ.addEventListener) darkMQ.addEventListener('change', () => S.prefs.theme === 'auto' && applyPrefs());
 
+  const themeDot = (v) =>
+    `<span class="theme-swatch" style="background:${
+      v === 'auto' ? `linear-gradient(135deg, ${THEME_BG.light} 50%, ${THEME_BG.dark} 50%)` : THEME_BG[v]
+    }"></span>`;
   const prefSeg = (k) =>
-    `<div class="seg full">${PREF_OPTS[k]
+    `<div class="seg full${k === 'theme' ? ' themes' : ''}">${PREF_OPTS[k]
       .map(
         ([v, l]) =>
-          `<button type="button" data-pref="${k}" data-val="${v}" class="${S.prefs[k] === v ? 'on' : ''}">${l}</button>`
+          `<button type="button" data-pref="${k}" data-val="${v}" class="${S.prefs[k] === v ? 'on' : ''}">${
+            k === 'theme' ? themeDot(v) : ''
+          }${l}</button>`
       )
       .join('')}</div>`;
 

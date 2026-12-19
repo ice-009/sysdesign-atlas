@@ -21,8 +21,11 @@ export const metadata: Metadata = {
 
 // Avoid a flash of the wrong theme (or of a sidebar you hid) before React hydrates.
 const THEME_INIT = `(function(){try{var t=localStorage.getItem('sd.theme');
-var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;
-document.documentElement.classList.toggle('dark',d);
+var dim=['dusk','mocha','graphite'],c=document.documentElement.classList;
+if(t!=='light'&&t!=='sepia'&&t!=='dark'&&dim.indexOf(t)<0)t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
+c.toggle('dark',t==='dark'||dim.indexOf(t)>=0);
+c.toggle('sepia',t==='sepia');
+for(var i=0;i<dim.length;i++)c.toggle(dim[i],t===dim[i]);
 if(localStorage.getItem('sd.sidebar.hidden')==='1')document.documentElement.dataset.sidebar='hidden';}catch(e){
 document.documentElement.classList.add('dark');}})();`;
 

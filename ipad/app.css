@@ -89,6 +89,73 @@
   --good: #34d399;
 }
 
+/* In-between themes: softer than Dark, darker than Light. Each one is applied
+   as `dark` plus its own class, so every dark-mode rule (code colours, button
+   text on the bright accent, highlights) still applies and only the palette
+   below changes. */
+/* Dusk: cool slate, for evenings. */
+:root.dark.dusk {
+  --bg: #1f2530;
+  --bg-soft: #252c38;
+  --bg-inset: #2e3644;
+  --panel: #242a35;
+  --border: #353e4d;
+  --border-strong: #485264;
+  --text: #e6ebf2;
+  --text-soft: #b5bfcc;
+  --text-dim: #8c97a8;
+  --accent: #7cc4fa;
+  --accent-text: #a5d8ff;
+  --grid: rgba(124, 196, 250, 0.05);
+  --glow: rgba(124, 196, 250, 0.15);
+  --code-bg: #1b212b;
+  --shadow-lg: 0 16px 48px rgba(5, 8, 14, 0.45);
+  --scrim: rgba(8, 11, 18, 0.45);
+  --good: #5eead4;
+}
+
+/* Mocha: warm brown, the evening sibling of Sepia. */
+:root.dark.mocha {
+  --bg: #2a2420;
+  --bg-soft: #312a25;
+  --bg-inset: #3a322c;
+  --panel: #2f2823;
+  --border: #453b31;
+  --border-strong: #5a4b3d;
+  --text: #f0e6d8;
+  --text-soft: #d0c0aa;
+  --text-dim: #a39079;
+  --accent: #f0a868;
+  --accent-text: #f6c391;
+  --grid: rgba(240, 168, 104, 0.05);
+  --glow: rgba(240, 168, 104, 0.14);
+  --code-bg: #251f1b;
+  --shadow-lg: 0 16px 48px rgba(12, 8, 4, 0.45);
+  --scrim: rgba(16, 11, 6, 0.45);
+  --good: #a3d977;
+}
+
+/* Graphite: neutral grey, no tint. */
+:root.dark.graphite {
+  --bg: #2a2b2f;
+  --bg-soft: #303135;
+  --bg-inset: #38393e;
+  --panel: #2e2f33;
+  --border: #414247;
+  --border-strong: #55565c;
+  --text: #ececef;
+  --text-soft: #c2c3c9;
+  --text-dim: #93959c;
+  --accent: #8ab4f8;
+  --accent-text: #aecbfa;
+  --grid: rgba(138, 180, 248, 0.05);
+  --glow: rgba(138, 180, 248, 0.14);
+  --code-bg: #252629;
+  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(0, 0, 0, 0.42);
+  --good: #6ee7b7;
+}
+
 :root[data-size='s']  { --prose-size: 16px; }
 :root[data-size='l']  { --prose-size: 19px; }
 :root[data-size='xl'] { --prose-size: 20.5px; }
@@ -858,6 +925,10 @@ button, a, [role='button'] { touch-action: manipulation; }
 :root.dark .seg button.on { background: var(--border-strong); }
 .seg.full { display: flex; }
 .seg.full button { flex: 1; padding: 0 6px; }
+/* Seven themes don't fit one row: wrap them into a grid of swatch buttons. */
+.seg.themes { display: grid; grid-template-columns: repeat(4, 1fr); }
+.seg.themes button { display: inline-flex; align-items: center; justify-content: center; gap: 0; padding: 0 4px; font-size: 13px; white-space: nowrap; }
+.seg.themes .theme-swatch { flex: none; margin-right: 6px; vertical-align: 0; }
 
 .notes { margin-top: 16px; padding: 18px; }
 .notes-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }

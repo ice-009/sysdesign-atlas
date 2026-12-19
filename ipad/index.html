@@ -27,14 +27,16 @@
     try { p = JSON.parse(localStorage.getItem('atlas.prefs') || '{}') || {}; } catch (e) {}
     var t = p.theme || 'auto';
     if (t === 'auto') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    var bgs = { light: '#ffffff', sepia: '#f6f0e4', dusk: '#1f2530', mocha: '#2a2420', graphite: '#2a2b2f', dark: '#07090e' };
+    if (!bgs[t]) t = 'light';
+    if (t === 'dusk' || t === 'mocha' || t === 'graphite') r.classList.add('dark');
     if (t !== 'light') r.classList.add(t);
     if (p.sbCollapsed) r.classList.add('sb-collapsed');
     r.dataset.size = p.size || 'm';
     r.dataset.font = p.font || 'sans';
     r.dataset.leading = p.leading || 'normal';
     r.dataset.width = p.width || 'normal';
-    var bg = { light: '#ffffff', sepia: '#f6f0e4', dark: '#07090e' }[t];
-    document.querySelector('meta[name="theme-color"]').setAttribute('content', bg);
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', bgs[t]);
   })();
 </script>
 <link rel="stylesheet" href="{{CSS}}">
