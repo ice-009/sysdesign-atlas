@@ -1121,4 +1121,30 @@ body[data-serif] .prose h4 { letter-spacing: -0.015em; }
 ::highlight(atlas-explain) {
   background-color: color-mix(in srgb, var(--accent) 22%, transparent);
 }
+
+/* Follow-up chat (components/ExplainChat.tsx). */
+.explain-composer {
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.explain-composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.explain-ask:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)) !important;
+}
+.explain-ask:hover {
+  border-color: var(--border-strong) !important;
+}
+/* "Thinking": three dots breathing in turn. */
+@keyframes explain-dot {
+  0%, 80%, 100% { opacity: .3; transform: scale(.85); }
+  40% { opacity: 1; transform: scale(1); }
+}
+.explain-dot {
+  animation: explain-dot 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .explain-dot { animation: none; opacity: .6; }
+}
 /* ---------- end explain selection ---------- */

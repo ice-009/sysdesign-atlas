@@ -8,7 +8,9 @@ import {
   cacheSet,
   clientIp,
   explain,
+  followUp,
   isConfigured,
+  parseChatMessages,
   parseExplainBody,
 } from '@/lib/explain';
 
@@ -17,6 +19,9 @@ import {
 
    POST { text, context?, topic?, section? }
    200  { explanation, kind: 'word' | 'passage' }
+
+   Follow-up chat: add messages: [{ role: 'assistant' | 'user', text }, ...]
+   (the explanation first, the reader's question last) and get 200 { reply }.
    4xx/5xx { error }  (a message that can be shown to the reader as is) */
 
 // Gemini gets 20s before we give up on it.
@@ -29,14 +34,28 @@ export async function POST(req: Request) {
   const body = await req.json().catch(() => null);
 
   let input;
+  let messages;
   try {
     input = parseExplainBody(body);
+    messages = parseChatMessages(body);
   } catch (err) {
     if (err instanceof ExplainError) return fail(err.status, err.message);
     throw err;
   }
 
   if (!isConfigured()) return fail(503, MESSAGES.notConfigured);
+
+  if (messages) {
+    if (!allowRequest(clientIp(req))) return fail(429, MESSAGES.rateLimited);
+    try {
+      const reply = await followUp(input, messages);
+      return NextResponse.json({ reply }, { headers: noStore });
+    } catch (err) {
+      if (err instanceof ExplainError) return fail(err.status, err.message);
+      console.error('[explain] unexpected follow-up failure', err instanceof Error ? err.message : err);
+      return fail(502, MESSAGES.upstream);
+    }
+  }
 
   // Repeat look-ups are free: serve them before counting against the limit.
   const key = cacheKey(input);

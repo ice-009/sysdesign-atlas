@@ -352,6 +352,7 @@
 
   function teardown() {
     finishGesture(true);
+    closeChat(); // leaving the topic ends the side chat (its conversation is kept)
     closeMenus();
     if (HAS_HIGHLIGHTS) {
       for (const c of HL) CSS.highlights.delete(`atlas-hl-${c}`);
@@ -730,7 +731,7 @@
     }
     if (explain) {
       explain = null; // a reply still on its way is dropped
-      if (HAS_HIGHLIGHTS) CSS.highlights.delete('atlas-explain');
+      paintExplainMark(); // back to the chat's passage, if a chat is open
     }
     hideSelectionBar();
   }
@@ -960,7 +961,8 @@
   const explainCache = new Map(); // text + context → Promise<{ explanation, kind }>, this session only
   const narrowMQ = window.matchMedia('(max-width: 639px)');
   const reduceMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
-  let explain = null; // { el, span, mode, side, text, result }
+  let explain = null; // { el, span, mode, side, text, payload, result }
+  let chat = null; // the open side chat — see "Follow-up chat" below
 
   const squash = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
@@ -999,15 +1001,16 @@
   }
 
   /* One POST to {API}/explain — through sync.js when it's there, so the
-     signed-in token and the macOS bridge are shared; plain fetch otherwise. */
-  function explainRequest(payload) {
+     signed-in token and the macOS bridge are shared; plain fetch otherwise.
+     The follow-up chat uses the same path (it adds `messages`). */
+  function explainRequest(payload, timeout = EXPLAIN_TIMEOUT) {
     const sync = window.AtlasSync;
     let call;
-    if (sync && typeof sync.request === 'function') call = sync.request('/explain', payload, { timeout: EXPLAIN_TIMEOUT });
+    if (sync && typeof sync.request === 'function') call = sync.request('/explain', payload, { timeout });
     else {
       const api = String(Atlas.data.api || '/api/ipad').replace(/\/$/, '');
       const ctl = new AbortController();
-      setTimeout(() => ctl.abort(), EXPLAIN_TIMEOUT);
+      setTimeout(() => ctl.abort(), timeout);
       call = fetch(`${api}/explain`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1019,9 +1022,37 @@
     // The macOS bridge has no timeout of its own on this side.
     let timer = 0;
     const late = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new ExplainError('That took too long — try again in a moment.')), EXPLAIN_TIMEOUT + 500);
+      timer = setTimeout(() => reject(new ExplainError('That took too long — try again in a moment.')), timeout + 500);
     });
     return Promise.race([call, late]).finally(() => clearTimeout(timer));
+  }
+
+  /* POST and read the JSON. Resolves { res, data }; a connection problem
+     throws an ExplainError with a reader-facing message. */
+  async function explainPost(payload, { timeout = EXPLAIN_TIMEOUT, offline = OFFLINE_MSG } = {}) {
+    if (navigator.onLine === false) throw new ExplainError(offline);
+    let res;
+    try {
+      res = await explainRequest(payload, timeout);
+    } catch (err) {
+      if (err instanceof ExplainError) throw err;
+      throw new ExplainError(err && err.name === 'AbortError' ? 'That took too long — try again in a moment.' : offline);
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { res, data };
+  }
+
+  /* The server's own words when it sent some, else ours for the status. */
+  function explainFailure(res, data, table, fallback) {
+    const msg = data && typeof data.error === 'string' && data.error.trim() ? data.error.trim().slice(0, 240) : '';
+    const err = new ExplainError(msg || table[res.status] || fallback);
+    err.retry = res.status !== 400 && res.status !== 413;
+    return err;
   }
 
   const STATUS_MSG = {
@@ -1032,31 +1063,18 @@
     503: 'Explanations aren’t available right now.',
   };
 
+  // One key per selection, shared by the explanation cache and the chats.
+  const explainKey = (payload) => `${payload.text}\u0000${payload.context || ''}`;
+
   function fetchExplanation(payload) {
-    const key = `${payload.text}\u0000${payload.context || ''}`;
+    const key = explainKey(payload);
     if (explainCache.has(key)) return explainCache.get(key);
     const job = (async () => {
-      if (navigator.onLine === false) throw new ExplainError(OFFLINE_MSG);
-      let res;
-      try {
-        res = await explainRequest(payload);
-      } catch (err) {
-        if (err instanceof ExplainError) throw err;
-        throw new ExplainError(err && err.name === 'AbortError' ? 'That took too long — try again in a moment.' : OFFLINE_MSG);
-      }
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
+      const { res, data } = await explainPost(payload);
       if (res.ok && data && typeof data.explanation === 'string' && data.explanation.trim()) {
         return { explanation: data.explanation.trim(), kind: data.kind === 'word' ? 'word' : 'passage' };
       }
-      const msg = data && typeof data.error === 'string' && data.error.trim() ? data.error.trim().slice(0, 240) : '';
-      const err = new ExplainError(msg || STATUS_MSG[res.status] || 'Couldn’t get an explanation — try again.');
-      err.retry = res.status !== 400 && res.status !== 413;
-      throw err;
+      throw explainFailure(res, data, STATUS_MSG, 'Couldn’t get an explanation — try again.');
     })();
     explainCache.set(key, job);
     job.catch(() => explainCache.delete(key)); // only answers are kept
@@ -1099,9 +1117,9 @@
     m.setAttribute('role', 'dialog');
     m.setAttribute('aria-label', 'Explanation');
     m.tabIndex = -1;
-    const st = { el: m, span: [s, e], text: payload.text, result: null, mode: '', side: '' };
+    const st = { el: m, span: [s, e], text: payload.text, payload, result: null, mode: '', side: '' };
     explain = st;
-    if (HAS_HIGHLIGHTS) CSS.highlights.set('atlas-explain', new Highlight(rangeOf(s, e)));
+    paintExplainMark();
 
     const guess = /\s/.test(payload.text) ? 'passage' : 'word';
     m.innerHTML = `<div class="ex-grab" aria-hidden="true"></div>
@@ -1109,6 +1127,8 @@
         <button type="button" class="ex-close" data-ex="close" aria-label="Close">${svgIcon('close', 16)}</button></div>
       <div class="ex-quote">${esc(payload.text)}</div>
       <div class="ex-body" aria-live="polite"></div>
+      <div class="ex-ask" hidden><input type="text" class="ex-ask-field" placeholder="Ask a follow-up…" enterkeyhint="send"
+        autocomplete="off" autocapitalize="sentences" aria-label="Ask a follow-up question"><button type="button" class="ex-ask-send" data-ex="ask" aria-label="Ask">${svgIcon('send', 16)}</button></div>
       <div class="ex-foot"><span>Gemini · can be imprecise</span><span class="ex-acts"></span></div>`;
     document.body.appendChild(m);
 
@@ -1118,6 +1138,7 @@
       const act = b.dataset.ex;
       if (act === 'close') closeMenus();
       else if (act === 'retry') load();
+      else if (act === 'ask') startChat();
       else if (act === 'copy' && st.result) {
         try {
           await navigator.clipboard.writeText(explainPlain(st.result.explanation));
@@ -1132,6 +1153,37 @@
     const body = m.querySelector('.ex-body');
     const acts = m.querySelector('.ex-acts');
     const label = m.querySelector('.ex-label > span');
+    const ask = m.querySelector('.ex-ask');
+    const field = m.querySelector('.ex-ask-field');
+
+    /* The follow-up field: a tap (or click) opens the side chat with its
+       composer focused, taking along anything typed here; Enter with text
+       asks straight away. A touch never focuses the field itself, so the
+       keyboard comes up once, in the chat. */
+    const startChat = (sendNow = false) => openChat(st, field.value, sendNow);
+    let touch = null;
+    field.addEventListener('touchstart', (ev) => (touch = ev.touches[0] ? [ev.touches[0].clientX, ev.touches[0].clientY] : null), { passive: true });
+    field.addEventListener(
+      'touchend',
+      (ev) => {
+        const t = ev.changedTouches[0];
+        if (!touch || !t || Math.hypot(t.clientX - touch[0], t.clientY - touch[1]) > 10) return;
+        ev.preventDefault();
+        startChat();
+      },
+      { passive: false }
+    );
+    field.addEventListener('mousedown', (ev) => ev.preventDefault());
+    field.addEventListener('click', () => startChat());
+    field.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        startChat(!!field.value.trim());
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeMenus();
+      }
+    });
 
     async function load() {
       body.innerHTML = '<div class="ex-skel" aria-label="Loading explanation"><span></span><span></span><span></span></div>';
@@ -1143,10 +1195,14 @@
         label.textContent = result.kind === 'word' ? 'Meaning' : 'Explain';
         body.innerHTML = explainHtml(result.explanation);
         acts.innerHTML = '<button type="button" data-ex="copy">Copy</button>';
+        const conv = chats.get(explainKey(payload));
+        field.placeholder = conv && conv.messages.length > 1 ? 'Continue the conversation…' : 'Ask a follow-up…';
+        ask.hidden = false;
       } catch (err) {
         if (explain !== st) return;
         const msg = err instanceof ExplainError ? err.message : 'Couldn’t get an explanation — try again.';
         body.innerHTML = `<p class="ex-error">${esc(msg)}</p>`;
+        ask.hidden = true;
         acts.innerHTML = err && err.retry === false ? '' : '<button type="button" data-ex="retry">Try again</button>';
       }
       placeExplain();
@@ -1215,6 +1271,354 @@
 
   window.addEventListener('resize', () => explain && placeExplain());
 
+  /* ---------- Follow-up chat: keep asking about the same passage ----------
+
+     "Ask a follow-up…" in a loaded explanation opens a side chat: a panel on
+     the right on a wide screen (no scrim, so the lesson stays readable and
+     scrollable), a bottom sheet under 900px. Opening it closes the card but
+     the passage stays tinted until the chat closes (×, Esc, or leaving the
+     topic). Tapping in the lesson doesn't close it: it isn't one of the
+     floating menus. Conversations live for the session, one per selection
+     (keyed like the explanation cache), so explaining the same passage again
+     and asking resumes where you left off.
+
+     The server is stateless: every question sends the selection again plus
+     the whole conversation, starting with the explanation, to the same
+     /explain path ({ ...payload, messages }) → { reply }. */
+
+  const CHAT_TIMEOUT = 30000;
+  const CHAT_MAX_Q = 1000; // characters in a question (the server's limit)
+  const CHAT_MAX_TURNS = 20; // messages per request, explanation included
+  const CHAT_MAX_ANSWER = 4000; // the server keeps this much of each answer
+  const CHAT_MAX_CHARS = 22000; // the server allows 24,000 across the conversation
+  const CHAT_MAX_BYTES = 30000; // the macOS bridge takes 32 KB per request
+  const CHAT_OFFLINE = 'You’re offline — follow-ups need a connection.';
+  const CHAT_STATUS = {
+    400: 'That question couldn’t be sent — try rewording it.',
+    413: 'That question is too long — keep it under about 1,000 characters.',
+    429: 'Lots of questions just now — try again in a minute.',
+    502: 'Couldn’t get an answer just now — try again.',
+    503: 'Follow-ups aren’t available right now.',
+  };
+  const CHAT_CHIPS = ['Give me an example', 'Explain it more simply', 'How is this used in real systems?'];
+  const chats = new Map(); // explainKey → { key, payload, slug, span, messages, pending, error, seq, draft }
+  let msgId = 0;
+  const message = (role, text) => ({ id: ++msgId, role, text });
+
+  /* The passage tint: the open card's passage, else the open chat's. */
+  function paintExplainMark() {
+    if (!HAS_HIGHLIGHTS) return;
+    const span = explain ? explain.span : chat && T && chat.conv.slug === T.slug ? chat.conv.span : null;
+    if (span) CSS.highlights.set('atlas-explain', new Highlight(rangeOf(span[0], span[1])));
+    else CSS.highlights.delete('atlas-explain');
+  }
+
+  /* What goes on the wire: the explanation, then as many of the latest
+     exchanges as fit the server's limits (older ones drop out in pairs, so
+     the turns still alternate and end with the new question). */
+  function chatBody(conv) {
+    const wire = conv.messages.map((m) => ({ role: m.role, text: m.role === 'assistant' ? m.text.slice(0, CHAT_MAX_ANSWER) : m.text }));
+    const first = wire[0];
+    let rest = wire.slice(1);
+    const body = () => ({ ...conv.payload, messages: [first, ...rest] });
+    const chars = () => rest.reduce((n, m) => n + m.text.length, first.text.length);
+    const bytes = () => new TextEncoder().encode(JSON.stringify(body())).length;
+    while (rest.length > 1 && (1 + rest.length > CHAT_MAX_TURNS || chars() > CHAT_MAX_CHARS || bytes() > CHAT_MAX_BYTES)) rest = rest.slice(2);
+    return body();
+  }
+
+  async function fetchReply(conv) {
+    const { res, data } = await explainPost(chatBody(conv), { timeout: CHAT_TIMEOUT, offline: CHAT_OFFLINE });
+    if (res.ok && data && typeof data.reply === 'string' && data.reply.trim()) return data.reply.trim();
+    throw explainFailure(res, data, CHAT_STATUS, 'Couldn’t get an answer — try again.');
+  }
+
+  /* Ask (or re-ask) the conversation's last question. */
+  async function askChat(conv) {
+    const seq = ++conv.seq;
+    conv.pending = true;
+    conv.error = null;
+    if (chat && chat.conv === conv) {
+      chat.stick = true;
+      syncChat();
+    }
+    let reply = null;
+    try {
+      reply = await fetchReply(conv);
+    } catch (err) {
+      if (conv.seq !== seq) return; // New chat, or a newer question
+      conv.error = { msg: err instanceof ExplainError ? err.message : 'Couldn’t get an answer — try again.', retry: !(err && err.retry === false) };
+    }
+    if (conv.seq !== seq) return;
+    if (reply) conv.messages.push(message('assistant', reply));
+    conv.pending = false;
+    if (chat && chat.conv === conv) syncChat({ answered: !!reply });
+  }
+
+  function sendQuestion(conv, raw) {
+    const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
+    if (!text || conv.pending) return false;
+    if (text.length > CHAT_MAX_Q) {
+      Atlas.toast('Keep a question under 1,000 characters.');
+      return false;
+    }
+    // A question that failed is replaced by the next one.
+    if (conv.messages[conv.messages.length - 1].role === 'user') conv.messages.pop();
+    conv.messages.push(message('user', text));
+    askChat(conv);
+    return true;
+  }
+
+  /* From a loaded explanation card: open (or switch) the chat to its passage. */
+  function openChat(st, text = '', sendNow = false) {
+    if (!T || !st || !st.result || explain !== st) return;
+    const key = explainKey(st.payload);
+    let conv = chats.get(key);
+    if (!conv) {
+      conv = { key, payload: st.payload, slug: T.slug, span: st.span, messages: [message('assistant', st.result.explanation)], pending: false, error: null, seq: 0, draft: '' };
+      chats.set(key, conv);
+    } else {
+      conv.slug = T.slug;
+      conv.span = st.span;
+    }
+    closeMenus(); // the card goes; paintExplainMark() below keeps its passage tinted
+    showChat(conv);
+    revealPassage(conv);
+    const typed = String(text || '');
+    if (sendNow && typed.trim() && !conv.pending) {
+      chat.input.value = '';
+      sendQuestion(conv, typed);
+    } else if (typed.trim()) chat.input.value = typed;
+    syncComposer();
+    try {
+      chat.input.focus({ preventScroll: true });
+      const n = chat.input.value.length;
+      chat.input.setSelectionRange(n, n);
+    } catch {
+      /* focus is a nicety */
+    }
+  }
+
+  /* As a bottom sheet the chat covers the lower part of the screen: bring the
+     passage it's about into the strip above it. (The side panel leaves the
+     reading column where it is.) */
+  function revealPassage(conv) {
+    if (!chat || window.innerWidth >= 900 || !T || conv.slug !== T.slug) return;
+    const box = rangeOf(conv.span[0], conv.span[1]).getBoundingClientRect();
+    const bar = document.getElementById('atlas-bar');
+    const barBottom = bar ? bar.getBoundingClientRect().bottom : 56;
+    const sheetTop = window.innerHeight - chat.el.offsetHeight;
+    if (box.top >= barBottom + 8 && box.bottom <= sheetTop - 12) return;
+    const room = sheetTop - barBottom;
+    const y = box.height < room - 24 ? barBottom + (room - box.height) / 2 : barBottom + 12;
+    window.scrollBy({ top: box.top - y, behavior: reduceMQ.matches ? 'auto' : 'smooth' });
+  }
+
+  function showChat(conv) {
+    if (chat && chat.conv === conv) return paintExplainMark();
+    if (chat) {
+      chat.conv.draft = chat.input.value; // switching passages keeps each one's draft
+      chat.thread.replaceChildren();
+    } else buildChat();
+    chat.conv = conv;
+    chat.stick = true;
+    chat.quote.textContent = conv.payload.text;
+    chat.input.value = conv.draft || '';
+    syncChat();
+    paintExplainMark();
+  }
+
+  function buildChat() {
+    const el = document.createElement('aside');
+    el.className = 'atlas-chat';
+    el.setAttribute('data-atlas-ui', '');
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', 'Ask about this passage');
+    el.innerHTML = `<div class="ch-grab" aria-hidden="true"></div>
+      <div class="ch-top">
+        <div class="ch-head"><span class="ch-title">${svgIcon('sparkle', 16)}<span>Ask about this</span></span>
+          <span class="ch-head-acts"><button type="button" class="ch-new" data-ch="new" hidden>New chat</button>
+          <button type="button" class="ch-close" data-ch="close" aria-label="Close">${svgIcon('close', 17)}</button></span></div>
+        <div class="ch-quote"></div>
+      </div>
+      <div class="ch-thread" aria-live="polite"></div>
+      <form class="ch-compose" novalidate>
+        <textarea class="ch-input" rows="1" placeholder="Ask a follow-up…" enterkeyhint="send" autocapitalize="sentences"
+          aria-label="Your question"></textarea>
+        <button type="submit" class="ch-send" aria-label="Send" disabled>${svgIcon('send', 17)}</button>
+      </form>
+      <div class="ch-foot"><span>Gemini · can be imprecise</span><span class="ch-count" aria-live="polite"></span></div>`;
+    document.body.appendChild(el);
+    root.classList.add('atlas-chat-open');
+    chat = {
+      el,
+      conv: null,
+      stick: true,
+      quote: el.querySelector('.ch-quote'),
+      thread: el.querySelector('.ch-thread'),
+      form: el.querySelector('.ch-compose'),
+      input: el.querySelector('.ch-input'),
+      send: el.querySelector('.ch-send'),
+      count: el.querySelector('.ch-count'),
+      newBtn: el.querySelector('.ch-new'),
+    };
+    const c = chat;
+
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-ch]');
+      if (!b || chat !== c) return;
+      const act = b.dataset.ch;
+      if (act === 'close') closeChat();
+      else if (act === 'retry' && !c.conv.pending) askChat(c.conv);
+      else if (act === 'chip') {
+        if (sendQuestion(c.conv, b.textContent)) c.input.focus({ preventScroll: true });
+      } else if (act === 'new') {
+        const conv = c.conv;
+        conv.seq++; // an answer still on its way is dropped
+        conv.pending = false;
+        conv.error = null;
+        conv.messages = conv.messages.slice(0, 1);
+        c.stick = true;
+        syncChat();
+        c.input.focus({ preventScroll: true });
+      }
+    });
+    c.form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submit();
+    });
+    c.input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        submit();
+      }
+    });
+    c.input.addEventListener('input', syncComposer);
+    c.thread.addEventListener('scroll', () => {
+      const t = c.thread;
+      c.stick = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
+    }, { passive: true });
+    function submit() {
+      if (c.send.disabled) return;
+      if (sendQuestion(c.conv, c.input.value)) {
+        c.input.value = '';
+        c.conv.draft = '';
+        syncComposer();
+      }
+    }
+
+    if (window.visualViewport) {
+      visualViewport.addEventListener('resize', fitChat);
+      visualViewport.addEventListener('scroll', fitChat);
+    }
+    fitChat();
+  }
+
+  /* Keep the chat above the on-screen keyboard: iOS shrinks only the visual
+     viewport, so a fixed panel's bottom would sit under the keys. */
+  function fitChat() {
+    if (!chat) return;
+    const vv = window.visualViewport;
+    const kb = vv ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0;
+    chat.el.style.setProperty('--kb', `${kb}px`);
+    chat.el.style.setProperty('--vvh', `${Math.round(vv ? vv.height : window.innerHeight)}px`);
+    chat.el.classList.toggle('kb', kb > 40);
+  }
+
+  function closeChat() {
+    if (!chat) return;
+    const c = chat;
+    chat = null;
+    c.conv.draft = c.input.value;
+    if (window.visualViewport) {
+      visualViewport.removeEventListener('resize', fitChat);
+      visualViewport.removeEventListener('scroll', fitChat);
+    }
+    root.classList.remove('atlas-chat-open');
+    if (c.el.contains(document.activeElement)) document.activeElement.blur();
+    paintExplainMark();
+    c.el.classList.add('out');
+    c.el.setAttribute('aria-hidden', 'true');
+    const gone = () => c.el.remove();
+    if (reduceMQ.matches) gone();
+    else {
+      c.el.addEventListener('animationend', gone, { once: true });
+      setTimeout(gone, 400);
+    }
+  }
+
+  /* Bring the thread in line with the conversation: messages are only ever
+     appended or cut from the end, so nodes are added and removed by id and
+     what's already shown (and announced) stays put. */
+  function syncChat({ answered = false } = {}) {
+    const { conv, thread } = chat;
+    const ids = new Set(conv.messages.map((m) => String(m.id)));
+    for (const n of [...thread.children]) if (!n.classList.contains('ch-msg') || !ids.has(n.dataset.id)) n.remove();
+    const shown = new Set([...thread.children].map((n) => n.dataset.id));
+    for (const m of conv.messages) {
+      if (shown.has(String(m.id))) continue;
+      const n = document.createElement('div');
+      n.className = `ch-msg ${m.role === 'user' ? 'ch-me' : 'ch-ai'}`;
+      n.dataset.id = String(m.id);
+      n.innerHTML = m.role === 'user' ? esc(m.text) : explainHtml(m.text);
+      thread.appendChild(n);
+    }
+    const extra = (cls, html) => {
+      const n = document.createElement('div');
+      n.className = cls;
+      n.innerHTML = html;
+      thread.appendChild(n);
+      return n;
+    };
+    if (conv.pending) {
+      extra('ch-typing', '<span></span><span></span><span></span><b class="ch-sr">Answering…</b>');
+    } else if (conv.error) {
+      extra('ch-error', `<span>${esc(conv.error.msg)}</span>${conv.error.retry ? '<button type="button" data-ch="retry">Try again</button>' : ''}`);
+    } else if (conv.messages.length === 1) {
+      extra('ch-chips', CHAT_CHIPS.map((q) => `<button type="button" class="ch-chip" data-ch="chip">${esc(q)}</button>`).join(''));
+    }
+    if (chat.stick) {
+      // A long answer starts at the question that asked it; a short one
+      // just scrolls into view.
+      const q = answered ? thread.querySelector('.ch-me:nth-last-child(2)') : null;
+      const top = q && thread.scrollHeight - q.offsetTop > thread.clientHeight ? q.offsetTop - 12 : thread.scrollHeight;
+      thread.scrollTop = top;
+    }
+    syncComposer();
+  }
+
+  function syncComposer() {
+    if (!chat) return;
+    const { input, send, count, newBtn, conv } = chat;
+    const v = input.value;
+    send.disabled = !v.trim() || conv.pending || v.trim().length > CHAT_MAX_Q;
+    const n = v.trim().length;
+    count.textContent = n > CHAT_MAX_Q - 200 ? `${n.toLocaleString()} / ${CHAT_MAX_Q.toLocaleString()}` : '';
+    count.classList.toggle('over', n > CHAT_MAX_Q);
+    newBtn.hidden = conv.messages.length < 2 && !conv.pending && !conv.error;
+    // 1–5 rows, then it scrolls.
+    input.style.height = 'auto';
+    const max = parseFloat(getComputedStyle(input).lineHeight) * 5 + 12;
+    input.style.height = `${Math.min(input.scrollHeight, max)}px`;
+    input.style.overflowY = input.scrollHeight > max ? 'auto' : 'hidden';
+  }
+
+  /* Esc closes the chat — the explanation card first, if one is open on top
+     (the app's own Esc handler closes that). Capture phase: the app ignores
+     keys typed into a text field, and the composer is one. */
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (!chat || e.key !== 'Escape' || e.defaultPrevented) return;
+      const inChat = chat.el.contains(e.target);
+      const pop = document.getElementById('atlas-popover');
+      if (!inChat && (menu || Atlas.searchOpen() || (pop && !pop.hidden))) return;
+      e.preventDefault();
+      closeChat();
+    },
+    true
+  );
+
   /* ---------- jumping to a mark (from the Library or search) ---------- */
 
   function jumpToMark(id) {
@@ -1236,6 +1640,7 @@
     trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
     sparkle: '<path d="M11 3.5 12.6 8a2.4 2.4 0 0 0 1.4 1.4l4.5 1.6-4.5 1.6a2.4 2.4 0 0 0-1.4 1.4L11 18.5 9.4 14A2.4 2.4 0 0 0 8 12.6L3.5 11 8 9.4A2.4 2.4 0 0 0 9.4 8Z"/><path d="M18.5 15.5v5M16 18h5"/>',
     close: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+    send: '<path d="M12 19V5.5M6 11l6-6 6 6"/>',
   };
   function svgIcon(name, size = 20) {
     return `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;

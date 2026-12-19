@@ -5,6 +5,19 @@ import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { IconX } from './Icons';
+import ExplainChat, { type ChatSession } from './ExplainChat';
+import {
+  LightMarkdown,
+  PassageQuote,
+  SendArrow,
+  Sparkle,
+  UI_ATTR,
+  elOf,
+  plain,
+  postExplain,
+  setHighlight,
+  topSafeNow,
+} from './explain-ui';
 
 /* Select a word or a passage in a lesson and ask what it means, without leaving
    the page — the Kindle "look it up" gesture.
@@ -30,15 +43,11 @@ const PILL_H = 32;
 const GAP = 10;
 const EDGE = 12;
 const CARD_MAX_W = 380;
-const CARD_EST_H = 230; // used only to choose a side before the card has rendered
+const CARD_EST_H = 276; // used only to choose a side before the card has rendered
 const SHEET_BELOW = 640;
-const HIGHLIGHT = 'atlas-explain';
-const UI_ATTR = 'data-explain-ui';
 
 const BLOCKS = 'p, li, td, th, blockquote, figcaption, dd, dt, pre, summary, h1, h2, h3, h4, h5, h6';
 const EXCLUDED = `input, textarea, select, [contenteditable=""], [contenteditable="true"], [data-no-explain], [${UI_ATTR}]`;
-
-const OFFLINE = 'You’re offline — explanations need a connection.';
 
 type Kind = 'word' | 'passage';
 type Rect = { top: number; bottom: number; left: number; right: number };
@@ -72,15 +81,15 @@ type Result =
   | { ok: true; explanation: string; kind: Kind }
   | { ok: false; error: string; retryable: boolean };
 
-/* Session cache: re-explaining the same selection is instant and free. */
+/* Session cache: re-explaining the same selection is instant and free. The
+   follow-up chat keys its conversations the same way. */
 const cache = new Map<string, { explanation: string; kind: Kind }>();
-const cacheKey = (p: Picked) => `${p.text}␞${p.context}`;
+const cacheKey = (p: Pick<Picked, 'text' | 'context'>) => `${p.text}␞${p.context}`;
 
 /* ---------------------------------------------------------------- helpers */
 
 const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), Math.max(lo, hi));
-const elOf = (n: Node | null) => (n ? (n.nodeType === 1 ? (n as Element) : n.parentElement) : null);
 const guessKind = (text: string): Kind => (!/\s/.test(text) && text.length <= 40 ? 'word' : 'passage');
 
 function headingText(h: Element) {
@@ -153,24 +162,6 @@ function anchorOf(range: Range): Rect | null {
   return { top: last.top, bottom: last.bottom, left: last.left, right: last.right };
 }
 
-function topSafeNow() {
-  const bar = document.querySelector('[data-chrome="topbar"]');
-  return bar ? Math.max(0, bar.getBoundingClientRect().bottom) : 0;
-}
-
-/* CSS Custom Highlight API keeps the passage marked while the card is open,
-   without the native selection (and on phones, its callout) hanging around. */
-function setHighlight(range: Range | null) {
-  if (typeof CSS === 'undefined' || !('highlights' in CSS) || typeof Highlight === 'undefined') return false;
-  try {
-    if (range) CSS.highlights.set(HIGHLIGHT, new Highlight(range));
-    else CSS.highlights.delete(HIGHLIGHT);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /* LinkPreview and the header menus close on an Escape keydown at the document.
    A non-bubbling synthetic one reaches exactly those listeners and none of the
    window-level shortcuts (so focus mode is left alone). */
@@ -179,138 +170,29 @@ function closeOtherPopovers() {
 }
 
 async function requestExplanation(p: Picked, topic: string, signal: AbortSignal): Promise<Result | null> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return { ok: false, error: OFFLINE, retryable: true };
-  }
-  const ctl = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    ctl.abort();
-  }, TIMEOUT_MS);
-  const forward = () => ctl.abort();
-  signal.addEventListener('abort', forward);
-  try {
-    const res = await fetch('/api/explain', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: p.text,
-        context: p.context || undefined,
-        topic: topic || undefined,
-        section: p.section || undefined,
-      }),
-      signal: ctl.signal,
-    });
-    let data: { explanation?: unknown; kind?: unknown; error?: unknown } | null = null;
-    try {
-      data = await res.json();
-    } catch {}
-    if (res.ok && typeof data?.explanation === 'string' && data.explanation.trim()) {
-      const out = { explanation: data.explanation.trim(), kind: (data.kind === 'word' ? 'word' : 'passage') as Kind };
-      cache.set(cacheKey(p), out);
-      return { ok: true, ...out };
+  const r = await postExplain(
+    {
+      text: p.text,
+      context: p.context || undefined,
+      topic: topic || undefined,
+      section: p.section || undefined,
+    },
+    (d) =>
+      typeof d.explanation === 'string' && d.explanation.trim()
+        ? { explanation: d.explanation.trim(), kind: (d.kind === 'word' ? 'word' : 'passage') as Kind }
+        : null,
+    {
+      signal,
+      timeoutMs: TIMEOUT_MS,
+      empty: 'No explanation came back. Try again.',
+      rateLimited: 'Too many explanations at once — give it a minute.',
+      generic: 'Couldn’t explain that right now. Try again in a moment.',
     }
-    const error =
-      typeof data?.error === 'string' && data.error.trim()
-        ? data.error.trim()
-        : res.ok
-          ? 'No explanation came back. Try again.'
-          : res.status === 429
-            ? 'Too many explanations at once — give it a minute.'
-            : 'Couldn’t explain that right now. Try again in a moment.';
-    return { ok: false, error, retryable: res.ok || res.status === 429 || res.status >= 500 };
-  } catch {
-    if (signal.aborted) return null; // the card was closed; nobody is waiting
-    if (timedOut) return { ok: false, error: 'That took too long. Try again in a moment.', retryable: true };
-    return { ok: false, error: OFFLINE, retryable: true };
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', forward);
-  }
-}
-
-/* ------------------------------------------------------ safe light markdown */
-
-/* The model's text is never parsed as HTML: it becomes React text nodes, and
-   only **bold**, `code` and blank-line paragraphs are given structure. */
-const codeStyle = { whiteSpace: 'normal', overflowWrap: 'anywhere', fontSize: '0.84em' } as const;
-
-function inlineCode(s: string, key: string): ReactNode[] {
-  const out: ReactNode[] = [];
-  const re = /`([^`\n]+?)`/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s))) {
-    if (m.index > last) out.push(s.slice(last, m.index));
-    out.push(
-      <code key={`${key}c${m.index}`} className="inline-code" style={codeStyle}>
-        {m[1]}
-      </code>
-    );
-    last = re.lastIndex;
-  }
-  if (last < s.length) out.push(s.slice(last));
-  return out;
-}
-
-function inline(s: string, key: string): ReactNode[] {
-  const out: ReactNode[] = [];
-  const re = /\*\*([^*\n]+?)\*\*|`([^`\n]+?)`/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s))) {
-    if (m.index > last) out.push(s.slice(last, m.index));
-    if (m[1] !== undefined) {
-      out.push(
-        <strong key={`${key}b${m.index}`} style={{ color: 'var(--text)', fontWeight: 600 }}>
-          {inlineCode(m[1], `${key}b${m.index}`)}
-        </strong>
-      );
-    } else {
-      out.push(
-        <code key={`${key}c${m.index}`} className="inline-code" style={codeStyle}>
-          {m[2]}
-        </code>
-      );
-    }
-    last = re.lastIndex;
-  }
-  if (last < s.length) out.push(s.slice(last));
-  return out;
-}
-
-function Explanation({ text }: { text: string }) {
-  const paras = text
-    .replace(/\r\n?/g, '\n')
-    .split(/\n\s*\n/)
-    .map((p) => p.replace(/\s*\n\s*/g, ' ').trim())
-    .filter(Boolean);
-  return (
-    <>
-      {paras.map((p, i) => (
-        <p key={i} style={{ margin: i ? '0.7em 0 0' : 0 }}>
-          {inline(p, String(i))}
-        </p>
-      ))}
-    </>
   );
-}
-
-const plain = (md: string) =>
-  md
-    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
-    .replace(/`([^`\n]+?)`/g, '$1')
-    .trim();
-
-/* A four-point sparkle; filled, so it reads at 12px. */
-function Sparkle({ size = 14 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M12 4.5c.5 4.6 2.9 7 7.5 7.5-4.6.5-7 2.9-7.5 7.5-.5-4.6-2.9-7-7.5-7.5 4.6-.5 7-2.9 7.5-7.5z" />
-      <path d="M19 2.5c.2 1.4 1.1 2.3 2.5 2.5-1.4.2-2.3 1.1-2.5 2.5-.2-1.4-1.1-2.3-2.5-2.5 1.4-.2 2.3-1.1 2.5-2.5z" />
-    </svg>
-  );
+  if (!r) return null; // the card was closed; nobody is waiting
+  if (!r.ok) return { ok: false, error: r.error, retryable: r.retryable };
+  cache.set(cacheKey(p), r.value);
+  return { ok: true, ...r.value };
 }
 
 /* ---------------------------------------------------------------- component */
@@ -323,6 +205,8 @@ export default function ExplainSelection({ topic }: { topic: string }) {
   const [card, setCardState] = useState<Card | null>(null);
   const [view, setView] = useState<View | null>(null);
   const [copied, setCopied] = useState<'' | 'ok' | 'fail'>('');
+  const [ask, setAsk] = useState(''); // the card's follow-up field
+  const [chat, setChatState] = useState<ChatSession | null>(null);
 
   // Synchronous mirrors: listeners bound once read the latest values from here.
   const pickedR = useRef<Picked | null>(null);
@@ -331,6 +215,8 @@ export default function ExplainSelection({ topic }: { topic: string }) {
   const pressedAt = useRef(0);
   const seq = useRef(0);
   const cardEl = useRef<HTMLDivElement>(null);
+  // The open chat, with the passage it highlights and where focus goes back to.
+  const chatR = useRef<{ session: ChatSession; range: Range; returnFocus: HTMLElement | null } | null>(null);
   const topicR = useRef(topic);
   topicR.current = topic;
 
@@ -360,12 +246,13 @@ export default function ExplainSelection({ topic }: { topic: string }) {
       if (!c) return;
       setCard(null);
       setCopied('');
-      setHighlight(null);
+      // With the chat open, its passage stays marked.
+      setHighlight(chatR.current?.range ?? null);
       const deliberate = reason === 'esc' || reason === 'button';
       // On a desktop, closing the card hands the selection back (so it can be
       // copied) without bringing the pill back for it. On touch, restoring it
       // would only summon the OS callout again.
-      if (deliberate && c.clearedNative && window.matchMedia('(hover: hover)').matches) {
+      if (deliberate && c.clearedNative && !chatR.current && window.matchMedia('(hover: hover)').matches) {
         try {
           if (c.picked.range.startContainer.isConnected) {
             dismissedR.current = c.picked.key;
@@ -396,6 +283,7 @@ export default function ExplainSelection({ topic }: { topic: string }) {
     const active = document.activeElement;
     setPicked(null);
     setCopied('');
+    setAsk('');
     setCard({
       open: ++seq.current,
       req: 0,
@@ -410,10 +298,55 @@ export default function ExplainSelection({ topic }: { topic: string }) {
     relayout();
   }, [relayout, setCard, setPicked]);
 
+  /* The card's follow-up field hands over to the side chat: the card closes,
+     its passage stays highlighted, and the chat takes the conversation that
+     belongs to this selection (a new one, or the one left earlier). */
+  const openChat = useCallback(
+    (draft: string, send: boolean) => {
+      const c = cardR.current;
+      if (!c || c.status !== 'done' || !c.explanation) return;
+      const prev = chatR.current;
+      const session: ChatSession = {
+        id: ++seq.current,
+        key: cacheKey(c.picked),
+        text: c.picked.text,
+        context: c.picked.context,
+        section: c.picked.section,
+        topic: topicR.current,
+        explanation: c.explanation,
+        draft,
+        send,
+      };
+      chatR.current = { session, range: c.picked.range, returnFocus: prev?.returnFocus ?? c.returnFocus };
+      setCard(null);
+      setCopied('');
+      setAsk('');
+      setHighlight(c.picked.range);
+      setChatState(session);
+    },
+    [setCard]
+  );
+
+  const closeChat = useCallback((reason: 'esc' | 'button' | 'route') => {
+    const ch = chatR.current;
+    if (!ch) return;
+    chatR.current = null;
+    setChatState(null);
+    if (!cardR.current) setHighlight(null);
+    const f = ch.returnFocus;
+    const inChat = !!document.activeElement?.closest('[data-explain-chat]');
+    if (reason !== 'route' && inChat) {
+      if (f && f.isConnected && f !== document.body) f.focus({ preventScroll: true });
+      else (document.activeElement as HTMLElement | null)?.blur();
+    }
+  }, []);
+
   const openR = useRef(open);
   openR.current = open;
   const closeR = useRef(close);
   closeR.current = close;
+  const closeChatR = useRef(closeChat);
+  closeChatR.current = closeChat;
 
   useEffect(() => setMounted(true), []);
 
@@ -485,16 +418,24 @@ export default function ExplainSelection({ topic }: { topic: string }) {
     };
 
     // mousedown, not pointerdown: on touch screens it only fires for a tap, so
-    // scrolling the page under an open sheet doesn't dismiss it.
+    // scrolling the page under an open sheet doesn't dismiss it. A click in the
+    // side chat counts as outside the card; nothing outside closes the chat.
     const onMouseDown = (e: MouseEvent) => {
-      if (cardR.current && !inUi(e.target)) closeR.current('outside');
+      if (!cardR.current) return;
+      const el = e.target instanceof Node ? elOf(e.target) : null;
+      if (!el?.closest('[data-explain-card], [data-explain-pill]')) closeR.current('outside');
     };
 
     const onKey = (e: KeyboardEvent) => {
       if (!e.isTrusted) return;
       if (e.key === 'Escape') {
         // Capture phase, so Esc closes this before it can exit focus mode.
-        if (cardR.current) {
+        const inChat = !!(e.target instanceof Node && elOf(e.target)?.closest('[data-explain-chat]'));
+        if (chatR.current && inChat) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeChatR.current('esc');
+        } else if (cardR.current) {
           e.preventDefault();
           e.stopPropagation();
           closeR.current('esc');
@@ -502,6 +443,10 @@ export default function ExplainSelection({ topic }: { topic: string }) {
           e.stopPropagation();
           dismissedR.current = pickedR.current.key;
           hide();
+        } else if (chatR.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeChatR.current('esc');
         }
         return;
       }
@@ -562,6 +507,7 @@ export default function ExplainSelection({ topic }: { topic: string }) {
   /* Leaving the page closes everything. */
   useEffect(() => {
     closeR.current('route');
+    closeChatR.current('route');
     setPicked(null);
   }, [pathname, setPicked]);
 
@@ -797,23 +743,7 @@ export default function ExplainSelection({ topic }: { topic: string }) {
               </span>
               {label}
             </div>
-            <blockquote
-              className="mt-1.5 border-l-2 pl-2.5 text-[14.5px] italic leading-snug"
-              title={card.picked.text.length > 90 ? card.picked.text : undefined}
-              style={{
-                margin: '6px 0 0',
-                borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)',
-                color: 'var(--text)',
-                fontFamily: 'var(--font-serif)',
-                display: '-webkit-box',
-                WebkitLineClamp: 2,
-                WebkitBoxOrient: 'vertical',
-                overflow: 'hidden',
-                overflowWrap: 'anywhere',
-              }}
-            >
-              {card.picked.text}
-            </blockquote>
+            <PassageQuote text={card.picked.text} />
           </div>
           <button
             type="button"
@@ -847,13 +777,59 @@ export default function ExplainSelection({ topic }: { topic: string }) {
               ))}
             </div>
           )}
-          {card.status === 'done' && card.explanation && <Explanation text={card.explanation} />}
+          {card.status === 'done' && card.explanation && <LightMarkdown text={card.explanation} />}
           {card.status === 'error' && (
             <p role="status" data-explain-error="" className="m-0 text-[13.5px]" style={{ color: 'var(--text-soft)' }}>
               {card.error}
             </p>
           )}
         </div>
+
+        {/* follow-up: one quiet field that hands over to the side chat */}
+        {card.status === 'done' && card.explanation && (
+          <form
+            className="shrink-0 px-3 pb-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              openChat(ask, !!ask.trim());
+            }}
+          >
+            <div
+              className="explain-ask flex h-9 items-center gap-1 rounded-full border pl-3.5 pr-1 transition-colors"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg-soft)' }}
+            >
+              <input
+                data-explain-ask=""
+                type="text"
+                value={ask}
+                maxLength={1000}
+                onChange={(e) => setAsk(e.target.value)}
+                // A click (or tap) goes straight to the chat; a keyboard user
+                // can type here first and press Enter.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => openChat(ask, false)}
+                placeholder="Ask a follow-up…"
+                aria-label="Ask a follow-up question"
+                autoComplete="off"
+                className="h-full min-w-0 flex-1 cursor-text bg-transparent text-[13.5px] outline-none placeholder:text-[var(--text-dim)]"
+                style={{ color: 'var(--text)' }}
+              />
+              <button
+                type="submit"
+                data-explain-ask-send=""
+                aria-label="Ask"
+                className="grid h-7 w-7 shrink-0 place-items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                style={
+                  ask.trim()
+                    ? { background: 'var(--accent)', color: 'var(--bg)' }
+                    : { color: 'var(--text-dim)' }
+                }
+              >
+                <SendArrow size={13} />
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* footer */}
         <div
@@ -890,6 +866,9 @@ export default function ExplainSelection({ topic }: { topic: string }) {
     <>
       <AnimatePresence>{pill}</AnimatePresence>
       <AnimatePresence>{panel}</AnimatePresence>
+      <AnimatePresence>
+        {chat && <ExplainChat key="explain-chat" session={chat} onClose={() => closeChat('button')} />}
+      </AnimatePresence>
     </>,
     document.body
   );
