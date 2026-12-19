@@ -1148,3 +1148,34 @@ body[data-serif] .prose h4 { letter-spacing: -0.015em; }
   .explain-dot { animation: none; opacity: .6; }
 }
 /* ---------- end explain selection ---------- */
+
+/* ---------- follow-up chat makes room ---------- */
+
+/* With the side chat open (ExplainSelection sets data-explain-chat-open), the
+   lesson slides left out from under it instead of being covered. The padding
+   is the panel's width less whatever margin the centred shell already leaves
+   on the right. The table of contents sits where the panel goes, so it steps
+   aside; on a small laptop the curriculum does too, so the text keeps a
+   comfortable measure. Below 900px the chat is narrow enough to overlay. */
+@media (min-width: 900px) {
+  :root { --learn-shell: 1600px; --explain-chat-room: 436px; }
+  [data-lesson-layout] {
+    transition: padding-right .34s cubic-bezier(.22, 1, .36, 1);
+  }
+  html[data-explain-chat-open] [data-lesson-layout] {
+    padding-right: max(2rem, calc(var(--explain-chat-room) - max(0px, (100vw - var(--learn-shell)) / 2)));
+  }
+  html[data-explain-chat-open] [data-chrome='toc'] {
+    display: none;
+  }
+}
+@media (min-width: 1536px) { :root { --learn-shell: 1900px; } }
+@media (min-width: 2400px) { :root { --learn-shell: 2200px; } }
+@media (min-width: 1024px) and (max-width: 1279px) {
+  html[data-explain-chat-open] [data-chrome='sidebar'] {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-lesson-layout] { transition: none; }
+}
