@@ -1091,3 +1091,34 @@ body[data-serif] .prose h1,
 body[data-serif] .prose h2,
 body[data-serif] .prose h3,
 body[data-serif] .prose h4 { letter-spacing: -0.015em; }
+
+/* ---------- explain selection (components/ExplainSelection.tsx) ---------- */
+
+/* Skeleton lines while an explanation loads: a slow, low-contrast sweep built
+   from the theme's own inset and border tones, so it reads in every theme. */
+@keyframes explain-shimmer {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+.explain-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--bg-inset) 0%,
+    var(--bg-inset) 30%,
+    var(--border) 50%,
+    var(--bg-inset) 70%,
+    var(--bg-inset) 100%
+  );
+  background-size: 200% 100%;
+  animation: explain-shimmer 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .explain-shimmer { animation: none; }
+}
+
+/* Keeps the explained passage marked while its card is open (CSS Custom
+   Highlight API; browsers without it keep the native selection instead). */
+::highlight(atlas-explain) {
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+/* ---------- end explain selection ---------- */
