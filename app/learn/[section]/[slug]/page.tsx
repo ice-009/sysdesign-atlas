@@ -18,6 +18,7 @@ import TableOfContents from '@/components/TableOfContents';
 import ReadingBar from '@/components/ReadingBar';
 import ResumeReading from '@/components/ResumeReading';
 import TopicKeys from '@/components/TopicKeys';
+import ExplainSelection from '@/components/ExplainSelection';
 import { IconArrow } from '@/components/Icons';
 
 export function generateStaticParams() {
@@ -134,7 +135,10 @@ export default async function TopicPage({
 
           <ResumeReading key={`${section}/${topic.slug}`} slug={topic.slug} />
 
-          <div className="prose mt-8" dangerouslySetInnerHTML={{ __html: topic.html }} />
+          <div className="prose mt-8" data-explain-root dangerouslySetInnerHTML={{ __html: topic.html }} />
+
+          {/* Select text in the lesson to get a short explanation beside it. */}
+          <ExplainSelection key={`explain:${section}/${topic.slug}`} topic={topic.title} />
 
           <NotePanel slug={topic.slug} section={section} />
 

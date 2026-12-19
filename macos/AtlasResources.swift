@@ -173,8 +173,10 @@ final class AtlasSync: NSObject, WKScriptMessageHandlerWithReply, URLSessionTask
               AtlasLocation.isLocal(origin), origin.path == AtlasLocation.home.path,
               let fields = message.body as? [String: String],
               let path = fields["path"], let method = fields["method"],
-              (path == "/session" && ["POST", "DELETE"].contains(method)) || (path == "/sync" && method == "POST"),
-              let body = fields["body"], body.utf8.count <= 4 * 1024 * 1024,
+              (path == "/session" && ["POST", "DELETE"].contains(method)) || (path == "/sync" && method == "POST")
+                || (path == "/explain" && method == "POST"),
+              // An Explain request is a short passage plus its paragraph; sync batches can be large.
+              let body = fields["body"], body.utf8.count <= (path == "/explain" ? 32 * 1024 : 4 * 1024 * 1024),
               let authorization = fields["authorization"], authorization.utf8.count <= 1024,
               !authorization.contains(where: { $0.isNewline }) else {
             replyHandler(nil, "Invalid Atlas sync request.")

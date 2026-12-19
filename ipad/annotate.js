@@ -393,6 +393,7 @@
     if (!T) return;
     paintMarkers(T.article.getBoundingClientRect());
     paintTop();
+    if (explain) placeExplain(); // text size or width changed under an open explanation
   }
 
   function paintHighlights(hide = null) {
@@ -727,6 +728,10 @@
       menu.remove();
       menu = null;
     }
+    if (explain) {
+      explain = null; // a reply still on its way is dropped
+      if (HAS_HIGHLIGHTS) CSS.highlights.delete('atlas-explain');
+    }
     hideSelectionBar();
   }
 
@@ -823,13 +828,25 @@
     area.setSelectionRange(area.value.length, area.value.length);
   }
 
+  // An explanation stays open while you scroll the page under it (a finger
+  // that starts on the text may be scrolling); only a tap outside closes it.
+  let outsideTap = null;
   document.addEventListener('pointerdown', (e) => {
-    if (menu && !menu.contains(e.target) && !e.target.closest('.atlas-marker')) closeMenus();
+    outsideTap = null;
+    if (!menu || menu.contains(e.target) || e.target.closest('.atlas-marker')) return;
+    if (explain && menu === explain.el) outsideTap = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    else closeMenus();
   });
+  document.addEventListener('pointerup', (e) => {
+    const t = outsideTap;
+    outsideTap = null;
+    if (t && t.id === e.pointerId && Math.hypot(e.clientX - t.x, e.clientY - t.y) < 10 && explain && menu === explain.el) closeMenus();
+  });
+  document.addEventListener('pointercancel', () => (outsideTap = null));
   window.addEventListener(
     'scroll',
     () => {
-      if (menu && !menu.classList.contains('atlas-note-editor')) closeMenus();
+      if (menu && !menu.classList.contains('atlas-note-editor') && !menu.classList.contains('atlas-explain')) closeMenus();
     },
     { passive: true }
   );
@@ -863,6 +880,14 @@
         pressed = null;
         if (!b || !span || !T) return;
         const [s, en] = span;
+        if (b.dataset.sel === 'explain') {
+          // Too long: say so and leave the selection alone to be trimmed.
+          if (b.getAttribute('aria-disabled') === 'true') return Atlas.toast('Select a shorter passage to explain.');
+          hideSelectionBar();
+          const r0 = window.getSelection();
+          if (r0) r0.removeAllRanges();
+          return openExplain(s, en);
+        }
         const rect2 = selBar.getBoundingClientRect();
         hideSelectionBar();
         const r = window.getSelection();
@@ -879,10 +904,17 @@
       });
       document.body.appendChild(selBar);
     }
+    const words = selSpan ? squash(index().text.slice(selSpan[0], selSpan[1])) : '';
+    const explainBtn =
+      words.replace(/\s/g, '').length < 2
+        ? ''
+        : `<span class="menu-sep"></span><button type="button" class="sel-explain" data-sel="explain"${
+            words.length > EXPLAIN_MAX ? ' aria-disabled="true" title="Select a shorter passage to explain"' : ''
+          }>${svgIcon('sparkle', 16)} Explain</button>`;
     selBar.innerHTML = pendingReplace
       ? `<div class="menu-row"><button type="button" class="primary" data-sel="${esc(tool.hlColor)}">Attach highlight here</button></div>`
       : `<div class="menu-row">${HL.map((c) => `<button type="button" class="swatch hl-${c}" data-sel="${c}" aria-label="Highlight ${c}"></button>`).join('')}
-         <span class="menu-sep"></span><button type="button" data-sel="note">${icon('note', 16)} Note</button></div>`;
+         <span class="menu-sep"></span><button type="button" data-sel="note">${icon('note', 16)} Note</button>${explainBtn}</div>`;
     selBar.hidden = false;
     const w = selBar.offsetWidth;
     const h = selBar.offsetHeight;
@@ -907,10 +939,281 @@
       if (s < 0 || e < 0) return hideSelectionBar();
       const span = trimSpan(index().text, [Math.min(s, e), Math.max(s, e)]);
       if (!span) return hideSelectionBar();
+      if (explain) closeMenus(); // a new selection replaces the open explanation
       selSpan = span;
       showSelectionBar(r.getBoundingClientRect());
     }, 220);
   });
+
+  /* ---------- Explain: a short AI explanation beside the text ----------
+
+     Select a word or passage, tap Explain: the passage stays tinted and a card
+     opens next to it (a bottom sheet on a phone). The card sits in the page,
+     so it scrolls with the text instead of covering it, and only a tap
+     outside, ×, Esc or leaving the topic closes it. */
+
+  const EXPLAIN_MAX = 600; // the server's limit, in characters
+  const EXPLAIN_CONTEXT = 1500;
+  const EXPLAIN_TIMEOUT = 25000;
+  const OFFLINE_MSG = 'You’re offline — explanations need a connection.';
+  const BLOCKS = 'p, li, td, th, blockquote, figcaption, dd, dt, summary, h2, h3, h4, .callout-body';
+  const explainCache = new Map(); // text + context → Promise<{ explanation, kind }>, this session only
+  const narrowMQ = window.matchMedia('(max-width: 639px)');
+  const reduceMQ = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let explain = null; // { el, span, mode, side, text, result }
+
+  const squash = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+  class ExplainError extends Error {}
+
+  /* Where the passage sits: its paragraph (for context) and the heading above it. */
+  function explainPayload(s, e) {
+    const text = squash(index().text.slice(s, e));
+    const r = rangeOf(s, e);
+    const elOf = (n) => (n.nodeType === 1 ? n : n.parentElement);
+    const inProse = (el) => (el && T.prose.contains(el) && el !== T.prose ? el : null);
+    const block =
+      inProse(elOf(r.commonAncestorContainer).closest(BLOCKS)) || inProse(elOf(r.startContainer).closest(BLOCKS));
+    let context = '';
+    if (block) {
+      const full = squash(
+        [...block.childNodes].map((n) => (n.nodeType === 1 && n.matches('.anchor, [data-atlas-ui]') ? '' : n.textContent)).join('')
+      );
+      if (full.length <= EXPLAIN_CONTEXT) context = full;
+      else {
+        // A long block: a window centred on the passage.
+        const at = Math.max(0, full.indexOf(text.slice(0, 60)));
+        const from = Math.max(0, Math.min(full.length - EXPLAIN_CONTEXT, at - (EXPLAIN_CONTEXT - text.length) / 2));
+        context = full.slice(Math.floor(from), Math.floor(from) + EXPLAIN_CONTEXT);
+      }
+    }
+    let section = '';
+    for (const h of T.prose.querySelectorAll('h2, h3')) {
+      if (h.compareDocumentPosition(r.startContainer) & Node.DOCUMENT_POSITION_FOLLOWING) section = squash(h.textContent.replace(/^#/, ''));
+      else break;
+    }
+    const payload = { text, topic: T.topic.title || '' };
+    if (context && context !== text) payload.context = context;
+    if (section) payload.section = section.slice(0, 200);
+    return payload;
+  }
+
+  /* One POST to {API}/explain — through sync.js when it's there, so the
+     signed-in token and the macOS bridge are shared; plain fetch otherwise. */
+  function explainRequest(payload) {
+    const sync = window.AtlasSync;
+    let call;
+    if (sync && typeof sync.request === 'function') call = sync.request('/explain', payload, { timeout: EXPLAIN_TIMEOUT });
+    else {
+      const api = String(Atlas.data.api || '/api/ipad').replace(/\/$/, '');
+      const ctl = new AbortController();
+      setTimeout(() => ctl.abort(), EXPLAIN_TIMEOUT);
+      call = fetch(`${api}/explain`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctl.signal,
+        cache: 'no-store',
+      });
+    }
+    // The macOS bridge has no timeout of its own on this side.
+    let timer = 0;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new ExplainError('That took too long — try again in a moment.')), EXPLAIN_TIMEOUT + 500);
+    });
+    return Promise.race([call, late]).finally(() => clearTimeout(timer));
+  }
+
+  const STATUS_MSG = {
+    400: 'That selection can’t be explained — try a different one.',
+    413: 'Select a shorter passage to explain.',
+    429: 'Lots of explanations just now — try again in a minute.',
+    502: 'Couldn’t get an explanation just now — try again.',
+    503: 'Explanations aren’t available right now.',
+  };
+
+  function fetchExplanation(payload) {
+    const key = `${payload.text}\u0000${payload.context || ''}`;
+    if (explainCache.has(key)) return explainCache.get(key);
+    const job = (async () => {
+      if (navigator.onLine === false) throw new ExplainError(OFFLINE_MSG);
+      let res;
+      try {
+        res = await explainRequest(payload);
+      } catch (err) {
+        if (err instanceof ExplainError) throw err;
+        throw new ExplainError(err && err.name === 'AbortError' ? 'That took too long — try again in a moment.' : OFFLINE_MSG);
+      }
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (res.ok && data && typeof data.explanation === 'string' && data.explanation.trim()) {
+        return { explanation: data.explanation.trim(), kind: data.kind === 'word' ? 'word' : 'passage' };
+      }
+      const msg = data && typeof data.error === 'string' && data.error.trim() ? data.error.trim().slice(0, 240) : '';
+      const err = new ExplainError(msg || STATUS_MSG[res.status] || 'Couldn’t get an explanation — try again.');
+      err.retry = res.status !== 400 && res.status !== 413;
+      throw err;
+    })();
+    explainCache.set(key, job);
+    job.catch(() => explainCache.delete(key)); // only answers are kept
+    return job;
+  }
+
+  /* Light markdown → HTML: escaped first, then only **bold**, `code` and
+     paragraphs (blank lines); single newlines become line breaks. */
+  function explainHtml(md) {
+    return String(md)
+      .replace(/\r\n?/g, '\n')
+      .split(/\n\s*\n/)
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => {
+        const html = p
+          .split(/(`[^`\n]+`)/)
+          .map((part, i) =>
+            i % 2
+              ? `<code>${esc(part.slice(1, -1))}</code>`
+              : esc(part)
+                  .replace(/\*\*(?=\S)([^*]+?)\*\*/g, '<strong>$1</strong>')
+                  .replace(/^[-*] /gm, '• ')
+                  .replace(/\n/g, '<br>')
+          )
+          .join('');
+        return `<p>${html}</p>`;
+      })
+      .join('');
+  }
+  const explainPlain = (md) => String(md).replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`\n]+)`/g, '$1');
+
+  function openExplain(s, e) {
+    if (!T) return;
+    const payload = explainPayload(s, e);
+    if (payload.text.replace(/\s/g, '').length < 2) return;
+    if (payload.text.length > EXPLAIN_MAX) return Atlas.toast('Select a shorter passage to explain.');
+
+    const m = newMenu('atlas-explain');
+    m.setAttribute('role', 'dialog');
+    m.setAttribute('aria-label', 'Explanation');
+    m.tabIndex = -1;
+    const st = { el: m, span: [s, e], text: payload.text, result: null, mode: '', side: '' };
+    explain = st;
+    if (HAS_HIGHLIGHTS) CSS.highlights.set('atlas-explain', new Highlight(rangeOf(s, e)));
+
+    const guess = /\s/.test(payload.text) ? 'passage' : 'word';
+    m.innerHTML = `<div class="ex-grab" aria-hidden="true"></div>
+      <div class="ex-head"><span class="ex-label">${svgIcon('sparkle', 14)}<span>${guess === 'word' ? 'Meaning' : 'Explain'}</span></span>
+        <button type="button" class="ex-close" data-ex="close" aria-label="Close">${svgIcon('close', 16)}</button></div>
+      <div class="ex-quote">${esc(payload.text)}</div>
+      <div class="ex-body" aria-live="polite"></div>
+      <div class="ex-foot"><span>Gemini · can be imprecise</span><span class="ex-acts"></span></div>`;
+    document.body.appendChild(m);
+
+    m.addEventListener('click', async (ev) => {
+      const b = ev.target.closest('[data-ex]');
+      if (!b) return;
+      const act = b.dataset.ex;
+      if (act === 'close') closeMenus();
+      else if (act === 'retry') load();
+      else if (act === 'copy' && st.result) {
+        try {
+          await navigator.clipboard.writeText(explainPlain(st.result.explanation));
+          b.textContent = 'Copied';
+          setTimeout(() => b.isConnected && (b.textContent = 'Copy'), 1400);
+        } catch {
+          Atlas.toast('Copying isn’t allowed here.');
+        }
+      }
+    });
+
+    const body = m.querySelector('.ex-body');
+    const acts = m.querySelector('.ex-acts');
+    const label = m.querySelector('.ex-label > span');
+
+    async function load() {
+      body.innerHTML = '<div class="ex-skel" aria-label="Loading explanation"><span></span><span></span><span></span></div>';
+      acts.innerHTML = '';
+      try {
+        const result = await fetchExplanation(payload);
+        if (explain !== st) return;
+        st.result = result;
+        label.textContent = result.kind === 'word' ? 'Meaning' : 'Explain';
+        body.innerHTML = explainHtml(result.explanation);
+        acts.innerHTML = '<button type="button" data-ex="copy">Copy</button>';
+      } catch (err) {
+        if (explain !== st) return;
+        const msg = err instanceof ExplainError ? err.message : 'Couldn’t get an explanation — try again.';
+        body.innerHTML = `<p class="ex-error">${esc(msg)}</p>`;
+        acts.innerHTML = err && err.retry === false ? '' : '<button type="button" data-ex="retry">Try again</button>';
+      }
+      placeExplain();
+    }
+
+    placeExplain(true);
+    try {
+      m.focus({ preventScroll: true });
+    } catch {
+      /* focus is a nicety */
+    }
+    load();
+  }
+
+  /* A card under the passage (or above it when there's no room), in page
+     coordinates so it travels with the text; a bottom sheet on a phone. */
+  function placeExplain(first = false) {
+    const st = explain;
+    if (!st || !T) return;
+    const m = st.el;
+    const r = rangeOf(st.span[0], st.span[1]);
+    const rects = [...r.getClientRects()].filter((x) => x.width || x.height);
+    const box = r.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+
+    if (narrowMQ.matches) {
+      if (st.mode !== 'sheet') {
+        m.classList.add('sheet');
+        m.classList.remove('above');
+        m.style.left = m.style.top = m.style.maxHeight = '';
+        st.mode = 'sheet';
+      }
+      // Keep the passage visible above the sheet.
+      if (first) {
+        const sheetTop = vh - Math.max(m.offsetHeight, vh * 0.42);
+        if (box.bottom > sheetTop - 16) {
+          window.scrollBy({ top: box.top - vh * 0.22, behavior: reduceMQ.matches ? 'auto' : 'smooth' });
+        }
+      }
+      return;
+    }
+    if (st.mode !== 'card') {
+      m.classList.remove('sheet');
+      st.mode = 'card';
+    }
+
+    // Anchor to the line the passage starts on (for a word) or the whole
+    // passage; horizontally centred on it, clamped to the screen.
+    const first_ = rects[0] || box;
+    const last = rects[rects.length - 1] || box;
+    const w = m.offsetWidth;
+    const cx = rects.length > 1 ? box.left + box.width / 2 : first_.left + first_.width / 2;
+    const left = Math.max(10, Math.min(vw - w - 10, cx - w / 2));
+    const barH = (document.getElementById('atlas-bar') || { offsetHeight: 56 }).offsetHeight || 56;
+    const below = vh - last.bottom - 24;
+    const above = first_.top - barH - 20;
+    const EST = 250; // roughly a loaded card; choosing the side once keeps it from hopping
+    if (first || !st.side) st.side = below >= EST || below >= above ? 'below' : 'above';
+    const room = st.side === 'below' ? below : above;
+    m.style.maxHeight = `${Math.max(180, Math.min(480, room))}px`;
+    m.classList.toggle('above', st.side === 'above');
+    m.style.left = `${left + window.scrollX}px`;
+    m.style.top = `${(st.side === 'below' ? last.bottom + 10 : first_.top - 10) + window.scrollY}px`;
+  }
+
+  window.addEventListener('resize', () => explain && placeExplain());
 
   /* ---------- jumping to a mark (from the Library or search) ---------- */
 
@@ -931,6 +1234,8 @@
     highlighter: '<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>',
     eraser: '<path d="m7 21-4.3-4.3a1 1 0 0 1 0-1.4l10-10a1 1 0 0 1 1.4 0l5.6 5.6a1 1 0 0 1 0 1.4L13 19"/><path d="M22 21H7M5 11l9 9"/>',
     trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+    sparkle: '<path d="M11 3.5 12.6 8a2.4 2.4 0 0 0 1.4 1.4l4.5 1.6-4.5 1.6a2.4 2.4 0 0 0-1.4 1.4L11 18.5 9.4 14A2.4 2.4 0 0 0 8 12.6L3.5 11 8 9.4A2.4 2.4 0 0 0 9.4 8Z"/><path d="M18.5 15.5v5M16 18h5"/>',
+    close: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
   };
   function svgIcon(name, size = 20) {
     return `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;

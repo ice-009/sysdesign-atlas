@@ -146,7 +146,7 @@
 
   const toWire = (r) => ({ id: r.id, kind: r.kind, topic: r.topic, data: r.data, clock: r.clock, deleted: !!r.deleted });
 
-  async function post(path, body, method = 'POST') {
+  async function post(path, body, method = 'POST', timeout = 30000) {
     const headers = { 'Content-Type': 'application/json', ...(st.token ? { Authorization: `Bearer ${st.token}` } : {}) };
     const payload = body ? JSON.stringify(body) : undefined;
     if (window.ATLAS_PLATFORM === 'macOS') {
@@ -157,7 +157,7 @@
     }
 
     const ctl = new AbortController();
-    const kill = setTimeout(() => ctl.abort(), 30000);
+    const kill = setTimeout(() => ctl.abort(), timeout);
     try {
       return await fetch(API + path, {
         method,
@@ -444,5 +444,10 @@
     paintSettings();
   })();
 
-  window.AtlasSync = { syncNow, status, signIn, signOut, state: st };
+  /* For other features on the same API (Explain in annotate.js): one POST with
+     the same sign-in, the same macOS bridge and a caller-chosen timeout.
+     Resolves to a Response; rejects when the network or the bridge fails. */
+  const request = (path, body, { timeout = 30000 } = {}) => post(path, body, 'POST', timeout);
+
+  window.AtlasSync = { syncNow, status, signIn, signOut, request, state: st };
 })();
