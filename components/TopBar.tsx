@@ -2,29 +2,14 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useState } from 'react';
 import { useSession } from 'next-auth/react';
 import { motion } from 'motion/react';
-import { IconSearch, IconSun, IconMoon, IconMenu, IconPhone } from './Icons';
+import { IconSearch, IconMenu, IconPhone } from './Icons';
+import ThemeMenu from './ThemeMenu';
 import UserMenu from './UserMenu';
 import { toggleDesktopSidebar } from './Sidebar';
 
-function useTheme() {
-  const [dark, setDark] = useState(true);
-  useEffect(() => setDark(document.documentElement.classList.contains('dark')), []);
-  const toggle = () => {
-    const next = !dark;
-    setDark(next);
-    document.documentElement.classList.toggle('dark', next);
-    try {
-      localStorage.setItem('sd.theme', next ? 'dark' : 'light');
-    } catch {}
-  };
-  return { dark, toggle };
-}
-
 export default function TopBar() {
-  const { dark, toggle } = useTheme();
   const { data: session } = useSession();
   const pathname = usePathname();
 
@@ -146,20 +131,7 @@ export default function TopBar() {
           <span className="hidden xl:inline">Get the app</span>
         </Link>
 
-        <button
-          onClick={toggle}
-          className="grid h-9 w-9 place-items-center rounded-lg border transition-colors"
-          style={{
-            borderColor: 'var(--border)',
-            background: 'var(--bg-soft)',
-            color: 'var(--text-soft)',
-          }}
-          aria-label="Toggle theme"
-        >
-          <motion.span key={dark ? 'd' : 'l'} initial={{ rotate: -90, opacity: 0 }} animate={{ rotate: 0, opacity: 1 }}>
-            {dark ? <IconSun size={16} /> : <IconMoon size={16} />}
-          </motion.span>
-        </button>
+        <ThemeMenu />
 
         <UserMenu />
       </div>
