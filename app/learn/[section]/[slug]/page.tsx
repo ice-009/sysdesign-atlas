@@ -59,7 +59,7 @@ export default async function TopicPage({
     <>
       <ReadingBar minutes={topic.minutes} />
       <TopicKeys prev={prev ? topicHref(prev) : undefined} next={next ? topicHref(next) : undefined} />
-      <div className="flex justify-center gap-8 px-5 xl:px-8">
+      <div data-lesson-layout className="flex justify-center gap-8 px-5 xl:px-8">
         <article data-reading className="min-w-0 flex-1 py-10 pb-28">
           <nav
             data-noise

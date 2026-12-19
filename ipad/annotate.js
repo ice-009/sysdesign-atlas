@@ -1382,6 +1382,7 @@
       conv.span = st.span;
     }
     closeMenus(); // the card goes; paintExplainMark() below keeps its passage tinted
+    if (!chat) holdPassage(conv.span); // the column is about to slide left
     showChat(conv);
     revealPassage(conv);
     const typed = String(text || '');
@@ -1397,6 +1398,31 @@
     } catch {
       /* focus is a nicety */
     }
+  }
+
+  /* The side panel pushes the reading column left (app.css), and back when it
+     closes. Call this just before the change: it notes where the passage is
+     on screen, then scrolls by however far it drifts on each frame while the
+     lines rewrap, so the reader keeps their place. */
+  function holdPassage(span, ms = 480) {
+    if (!span || !T || window.innerWidth < 900) return;
+    let r;
+    let y0;
+    try {
+      r = rangeOf(span[0], span[1]);
+      const box = r.getBoundingClientRect();
+      if (!box.height || box.bottom < 0 || box.top > window.innerHeight) return;
+      y0 = box.top;
+    } catch {
+      return;
+    }
+    const end = performance.now() + ms;
+    const tick = () => {
+      const d = r.getBoundingClientRect().top - y0;
+      if (Math.abs(d) >= 1) window.scrollBy(0, d);
+      if (performance.now() < end) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
 
   /* As a bottom sheet the chat covers the lower part of the screen: bring the
@@ -1534,6 +1560,7 @@
       visualViewport.removeEventListener('resize', fitChat);
       visualViewport.removeEventListener('scroll', fitChat);
     }
+    if (T && c.conv.slug === T.slug) holdPassage(c.conv.span);
     root.classList.remove('atlas-chat-open');
     if (c.el.contains(document.activeElement)) document.activeElement.blur();
     paintExplainMark();

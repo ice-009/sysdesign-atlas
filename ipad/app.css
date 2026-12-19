@@ -1591,6 +1591,16 @@ kbd {
 /* The highlighter button moves out from under the panel. */
 @media (min-width: 900px) {
   :root.atlas-chat-open #atlas-dock { right: calc(min(420px, 100vw) + 14px + var(--safe-r)); }
+  /* The reading column slides left out from under the panel instead of
+     being covered by it. */
+  #atlas-view { transition: padding-right 0.34s var(--ease); }
+  :root.atlas-chat-open #atlas-view { padding-right: calc(min(420px, 100vw) + var(--gutter) + var(--safe-r)); }
+}
+/* On a small landscape screen the curriculum steps aside too while the chat
+   is open, so the text keeps a comfortable measure; it comes back after. */
+@media (min-width: 1024px) and (max-width: 1279px) {
+  :root.atlas-chat-open:not(.sb-collapsed) #atlas-sidebar { transform: translateX(-100%); }
+  :root.atlas-chat-open:not(.sb-collapsed) #atlas-main { margin-left: 0; }
 }
 
 .ch-grab { display: none; }
@@ -1779,6 +1789,7 @@ kbd {
 @keyframes ch-down { to { transform: translateY(100%); } }
 
 @media (prefers-reduced-motion: reduce) {
+  #atlas-view { transition: none; }
   .atlas-chat { animation: fade-in 0.12s linear; }
   .atlas-chat.out { animation: none; }
   .ch-typing span { animation: none; opacity: 0.55; }

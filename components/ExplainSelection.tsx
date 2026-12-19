@@ -195,6 +195,24 @@ async function requestExplanation(p: Picked, topic: string, signal: AbortSignal)
   return { ok: true, ...r.value };
 }
 
+/* Keep a passage where it is on screen while the layout around it changes
+   for a moment (the lesson sliding over for the chat). Measures now, then
+   scrolls by however far the passage drifts on each frame. */
+function holdInPlace(range: Range | null, ms = 480): () => void {
+  if (!range || !window.matchMedia('(min-width: 900px)').matches) return () => {};
+  const start = range.getBoundingClientRect();
+  if (!start.height || start.bottom < 0 || start.top > window.innerHeight) return () => {};
+  const end = performance.now() + ms;
+  let raf = 0;
+  const tick = () => {
+    const d = range.getBoundingClientRect().top - start.top;
+    if (Math.abs(d) >= 1) window.scrollBy({ top: d, behavior: 'instant' });
+    if (performance.now() < end) raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => cancelAnimationFrame(raf);
+}
+
 /* ---------------------------------------------------------------- component */
 
 export default function ExplainSelection({ topic }: { topic: string }) {
@@ -340,6 +358,23 @@ export default function ExplainSelection({ topic }: { topic: string }) {
       else (document.activeElement as HTMLElement | null)?.blur();
     }
   }, []);
+
+  /* The open chat pushes the lesson left (globals.css keys off this
+     attribute). As the lines rewrap, hold the passage at the same height on
+     screen so the reader doesn't lose their place, both ways. */
+  const chatOpen = !!chat;
+  useEffect(() => {
+    if (!chatOpen) return;
+    const html = document.documentElement;
+    const range = chatR.current?.range ?? null;
+    let stop = holdInPlace(range);
+    html.setAttribute('data-explain-chat-open', '');
+    return () => {
+      stop();
+      stop = holdInPlace(range);
+      html.removeAttribute('data-explain-chat-open');
+    };
+  }, [chatOpen]);
 
   const openR = useRef(open);
   openR.current = open;
